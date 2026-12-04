@@ -1057,8 +1057,20 @@ fn test_gemma4_soft_prompt_and_validation() {
 struct ParityPayloads {
     embd: Vec<u8>,
     out_norm: Vec<u8>,
+    gguf_out_norm: Vec<u8>,
     out_head: Vec<u8>,
     layers: Vec<Vec<u8>>,
+    gguf_layers: Vec<Vec<u8>>,
+}
+
+fn bf16_to_folded_f32_bytes(raw_bf16: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw_bf16.len() * 2);
+    for chunk in raw_bf16.chunks_exact(2) {
+        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let val = f32::from_bits(u32::from(bits) << 16) + 1.0_f32;
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    out
 }
 
 impl ParityPayloads {
@@ -1129,11 +1141,25 @@ impl ParityPayloads {
                 0.02,
             )));
         }
+        let out_norm = encode_bf16_vec(&deterministic_pattern(hidden_dim, 11, 0.05));
+        let gguf_out_norm = bf16_to_folded_f32_bytes(&out_norm);
+        let mut gguf_layers = Vec::with_capacity(layers.len());
+        for (idx, buf) in layers.iter().enumerate() {
+            let slot = idx % 13;
+            let is_norm = matches!(slot, 0 | 4 | 5 | 7 | 8 | 12);
+            if is_norm {
+                gguf_layers.push(bf16_to_folded_f32_bytes(buf));
+            } else {
+                gguf_layers.push(buf.clone());
+            }
+        }
         Self {
             embd: encode_f32_vec(&deterministic_pattern(hidden_dim * vocab_size, 10, 0.05)),
-            out_norm: encode_bf16_vec(&deterministic_pattern(hidden_dim, 11, 0.05)),
+            out_norm,
+            gguf_out_norm,
             out_head: encode_f32_vec(&deterministic_pattern(hidden_dim * vocab_size, 12, 0.04)),
             layers,
+            gguf_layers,
         }
     }
 
@@ -1147,9 +1173,9 @@ impl ParityPayloads {
             ),
             (
                 "output_norm.weight".to_owned(),
-                QuantType::BF16,
+                QuantType::F32,
                 vec![8],
-                self.out_norm.as_slice(),
+                self.gguf_out_norm.as_slice(),
             ),
             (
                 "output.weight".to_owned(),
@@ -1161,31 +1187,26 @@ impl ParityPayloads {
         for l in 0..num_layers {
             let b = l * 13;
             let specs = [
-                ("attn_norm.weight", QuantType::BF16, vec![8], b),
+                ("attn_norm.weight", QuantType::F32, vec![8], b),
                 ("attn_q.weight", QuantType::F32, vec![8, 8], b + 1),
                 ("attn_k.weight", QuantType::F32, vec![8, 4], b + 2),
                 ("attn_v.weight", QuantType::F32, vec![8, 4], b + 3),
-                ("attn_q_norm.weight", QuantType::BF16, vec![4], b + 4),
-                ("attn_k_norm.weight", QuantType::BF16, vec![4], b + 5),
+                ("attn_q_norm.weight", QuantType::F32, vec![4], b + 4),
+                ("attn_k_norm.weight", QuantType::F32, vec![4], b + 5),
                 ("attn_output.weight", QuantType::F32, vec![8, 8], b + 6),
-                (
-                    "post_attention_norm.weight",
-                    QuantType::BF16,
-                    vec![8],
-                    b + 7,
-                ),
-                ("ffn_norm.weight", QuantType::BF16, vec![8], b + 8),
+                ("post_attention_norm.weight", QuantType::F32, vec![8], b + 7),
+                ("ffn_norm.weight", QuantType::F32, vec![8], b + 8),
                 ("ffn_gate.weight", QuantType::F32, vec![8, 8], b + 9),
                 ("ffn_up.weight", QuantType::F32, vec![8, 8], b + 10),
                 ("ffn_down.weight", QuantType::F32, vec![8, 8], b + 11),
-                ("post_ffw_norm.weight", QuantType::BF16, vec![8], b + 12),
+                ("post_ffw_norm.weight", QuantType::F32, vec![8], b + 12),
             ];
             for (suffix, q, shape, idx) in specs {
                 out.push((
                     format!("blk.{l}.{suffix}"),
                     q,
                     shape,
-                    self.layers[idx].as_slice(),
+                    self.gguf_layers[idx].as_slice(),
                 ));
             }
         }
@@ -1463,5 +1484,394 @@ fn test_matvec_any_rayon_parallel_gguf_and_safetensors_parity() {
     for i in 0..rows {
         assert_eq!(seq_out[i].to_bits(), par_gguf_out[i].to_bits());
         assert_eq!(seq_out[i].to_bits(), par_st_out[i].to_bits());
+    }
+}
+
+#[test]
+fn test_gemma3_global_linear_rope_scaling_and_attn_scale() {
+    let payloads = ParityPayloads::new_tiny(6);
+    let gguf_specs = payloads.gguf_specs(6);
+    let gguf_refs: Vec<(&str, QuantType, &[usize], &[u8])> = gguf_specs
+        .iter()
+        .map(|(n, q, s, b)| (n.as_str(), *q, s.as_slice(), *b))
+        .collect();
+    let gguf_kvs = [
+        ("gemma3.block_count", GgufValue::Uint32(6)),
+        ("gemma3.embedding_length", GgufValue::Uint32(8)),
+        ("gemma3.feed_forward_length", GgufValue::Uint32(8)),
+        ("gemma3.attention.head_count", GgufValue::Uint32(2)),
+        ("gemma3.attention.head_count_kv", GgufValue::Uint32(1)),
+        ("gemma3.attention.key_length", GgufValue::Uint32(4)),
+        ("gemma3.attention.sliding_window", GgufValue::Uint32(3)),
+        ("gemma3.vocab_size", GgufValue::Uint32(16)),
+        (
+            "gemma3.attention.layer_norm_rms_epsilon",
+            GgufValue::Float32(1e-6),
+        ),
+        ("gemma3.rope.freq_base", GgufValue::Float32(1_000_000.0)),
+        ("gemma3.rope.scaling.type", GgufValue::String("linear")),
+        ("gemma3.rope.scaling.factor", GgufValue::Float32(8.0)),
+        ("gemma3.query_pre_attn_scalar", GgufValue::Float32(9.0)),
+    ];
+    let gguf_bytes = create_gguf_with_payloads("gemma3", 32, &gguf_kvs, &gguf_refs);
+    let gguf_file = GgufFile::parse(&gguf_bytes).expect("parse gemma3 6L gguf");
+    let scaled_recipe = GemmaRecipe::from_gguf(&gguf_file).expect("hydrate gemma3 scaled");
+    assert!(!scaled_recipe.use_unit_offset_norm);
+    assert_eq!(scaled_recipe.rope_scaling_factor_global, Some(8.0));
+    assert!((scaled_recipe.attn_scale.unwrap() - (1.0 / 3.0)).abs() < 1e-6);
+
+    let mut unscaled_recipe = scaled_recipe.clone();
+    unscaled_recipe.rope_scaling_factor_global = None;
+
+    let mut logits_scaled = vec![0.0_f32; 16];
+    let mut kv_scaled = vec![0.0_f32; 6 * 2 * 12 * 4];
+    let mut ctx_scaled =
+        ExecutionContext::new(&[1, 3, 7, 2], 12, &mut logits_scaled, &mut kv_scaled).unwrap();
+    scaled_recipe
+        .prefill_step(&mut ctx_scaled, &gguf_file)
+        .expect("scaled prefill");
+
+    let mut logits_unscaled = vec![0.0_f32; 16];
+    let mut kv_unscaled = vec![0.0_f32; 6 * 2 * 12 * 4];
+    let mut ctx_unscaled =
+        ExecutionContext::new(&[1, 3, 7, 2], 12, &mut logits_unscaled, &mut kv_unscaled).unwrap();
+    unscaled_recipe
+        .prefill_step(&mut ctx_unscaled, &gguf_file)
+        .expect("unscaled prefill");
+
+    let max_diff = logits_scaled
+        .iter()
+        .zip(logits_unscaled.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff > 1e-6,
+        "global layer 5 must reflect linear RoPE scaling factor 8.0 vs unscaled"
+    );
+}
+
+#[test]
+fn test_gemma2_pre_softmax_attn_logit_softcapping() {
+    let mut g2 = GemmaRecipe::new_gemma2();
+    g2.num_layers = 1;
+    g2.hidden_dim = 8;
+    g2.ffn_dim = 8;
+    g2.n_heads_q = 2;
+    g2.n_heads_kv = 1;
+    g2.head_dim = 4;
+    g2.vocab_size = 16;
+    g2.sliding_window = 2;
+    g2.attn_logit_softcap = Some(1.5);
+    g2.final_logit_softcap = None;
+
+    let mut weights = MapWeights::new();
+    populate_dense_gemma_weights(&mut weights, DenseWeightSpec::tiny(1));
+    // Non-uniform Q/K/V weights produce distinct token keys/values and large pre-softmax scores.
+    weights.insert_f32(
+        "blk.0.attn_q.weight",
+        &[8, 8],
+        &deterministic_pattern(64, 3, 0.8),
+    );
+    weights.insert_f32(
+        "blk.0.attn_k.weight",
+        &[8, 4],
+        &deterministic_pattern(32, 7, 0.8),
+    );
+    weights.insert_f32(
+        "blk.0.attn_v.weight",
+        &[8, 4],
+        &deterministic_pattern(32, 11, 0.6),
+    );
+
+    let mut logits_capped = vec![0.0_f32; 16];
+    let mut kv_capped = vec![0.0_f32; 64];
+    let mut ctx_capped =
+        ExecutionContext::new(&[1, 2, 3], 8, &mut logits_capped, &mut kv_capped).unwrap();
+    g2.prefill_step(&mut ctx_capped, &weights)
+        .expect("gemma2 softcapped prefill");
+
+    let mut g2_uncapped = g2.clone();
+    g2_uncapped.attn_logit_softcap = None;
+    let mut logits_uncapped = vec![0.0_f32; 16];
+    let mut kv_uncapped = vec![0.0_f32; 64];
+    let mut ctx_uncapped =
+        ExecutionContext::new(&[1, 2, 3], 8, &mut logits_uncapped, &mut kv_uncapped).unwrap();
+    g2_uncapped
+        .prefill_step(&mut ctx_uncapped, &weights)
+        .expect("gemma2 uncapped prefill");
+
+    for &val in &logits_capped {
+        assert!(val.is_finite());
+    }
+    let max_diff = logits_capped
+        .iter()
+        .zip(logits_uncapped.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff > 1e-6,
+        "pre-softmax attn_logit_softcap must affect attention weighting over V"
+    );
+}
+
+#[test]
+fn test_gemma4_rmsnorm_direct_weights_and_final_softcap() {
+    let g4_st_bytes = create_synthetic_safetensors(
+        &[
+            ("general.architecture", "gemma4"),
+            ("num_hidden_layers", "2"),
+            ("hidden_size", "8"),
+            ("intermediate_size", "8"),
+            ("num_attention_heads", "2"),
+            ("num_key_value_heads", "1"),
+            ("head_dim", "4"),
+            ("sliding_window", "4"),
+            ("vocab_size", "16"),
+            ("final_logit_softcapping", "2.5"),
+        ],
+        &[],
+    );
+    let st_file = SafeTensorsFile::from_bytes(&g4_st_bytes).expect("parse gemma4 st");
+    let mut recipe = Gemma4Recipe::from_safetensors(&st_file).expect("hydrate gemma4 st");
+    assert!(!recipe.use_unit_offset_norm);
+    assert_eq!(recipe.final_logit_softcap, Some(2.5));
+
+    let mut weights = MapWeights::new();
+    let mut spec = DenseWeightSpec::tiny(2);
+    spec.use_qk_norm = true;
+    populate_dense_gemma_weights(&mut weights, spec);
+    weights.insert_f32("output.weight", &[8, 16], &[2.0; 8 * 16]);
+    recipe.vocab_size = 16;
+
+    let mut logits = vec![0.0_f32; 16];
+    let mut kv = vec![0.0_f32; 2 * 2 * 8 * 4];
+    let mut ctx = ExecutionContext::new(&[1, 3], 8, &mut logits, &mut kv).unwrap();
+    recipe
+        .prefill_step(&mut ctx, &weights)
+        .expect("gemma4 prefill with final_logit_softcap");
+
+    for &val in &logits {
+        assert!(val.is_finite() && val.abs() <= 2.5 + 1e-6);
+    }
+}
+
+#[test]
+fn test_batched_prefill_matches_sequential_token_by_token_parity() {
+    let payloads = ParityPayloads::new_tiny(6);
+    let gguf_specs = payloads.gguf_specs(6);
+    let gguf_refs: Vec<(&str, QuantType, &[usize], &[u8])> = gguf_specs
+        .iter()
+        .map(|(n, q, s, b)| (n.as_str(), *q, s.as_slice(), *b))
+        .collect();
+    let gguf_kvs = [
+        ("gemma3.block_count", GgufValue::Uint32(6)),
+        ("gemma3.embedding_length", GgufValue::Uint32(8)),
+        ("gemma3.feed_forward_length", GgufValue::Uint32(8)),
+        ("gemma3.attention.head_count", GgufValue::Uint32(2)),
+        ("gemma3.attention.head_count_kv", GgufValue::Uint32(1)),
+        ("gemma3.attention.key_length", GgufValue::Uint32(4)),
+        // Deliberately smaller than prompt length (6) to test ring wraparound during batched prefill.
+        ("gemma3.attention.sliding_window", GgufValue::Uint32(3)),
+        ("gemma3.vocab_size", GgufValue::Uint32(16)),
+        (
+            "gemma3.attention.layer_norm_rms_epsilon",
+            GgufValue::Float32(1e-6),
+        ),
+        ("gemma3.rope.freq_base", GgufValue::Float32(1_000_000.0)),
+        ("gemma3.rope.scaling.factor", GgufValue::Float32(8.0)),
+    ];
+    let gguf_bytes = create_gguf_with_payloads("gemma3", 32, &gguf_kvs, &gguf_refs);
+    let gguf_file = GgufFile::parse(&gguf_bytes).expect("parse gguf");
+    let recipe = GemmaRecipe::from_gguf(&gguf_file).expect("hydrate gemma3");
+
+    let soft = deterministic_pattern(16, 77, 0.15);
+    let tokens = [1_u32, 3, 5, 7];
+
+    let mut logits_batched = vec![0.0_f32; 16];
+    let mut kv_batched = vec![0.0_f32; 6 * 2 * 12 * 4];
+    let mut ctx_batched = ExecutionContext::new(&tokens, 12, &mut logits_batched, &mut kv_batched)
+        .unwrap()
+        .with_soft_prompt_embeds(&soft, 2, 8)
+        .unwrap();
+    recipe
+        .prefill_step(&mut ctx_batched, &gguf_file)
+        .expect("batched prefill succeeds");
+    ctx_batched.prepare_decode(9).unwrap();
+    recipe
+        .decode_step(&mut ctx_batched, &gguf_file)
+        .expect("post-batched decode succeeds");
+
+    // Reference execution feeding each token as an individual M=1 prefill step.
+    let mut logits_ref = vec![0.0_f32; 16];
+    let mut kv_ref = vec![0.0_f32; 6 * 2 * 12 * 4];
+    {
+        let mut ctx0 = ExecutionContext::new(&[], 12, &mut logits_ref, &mut kv_ref)
+            .unwrap()
+            .with_soft_prompt_embeds(&soft[..8], 1, 8)
+            .unwrap();
+        recipe.prefill_step(&mut ctx0, &gguf_file).unwrap();
+        assert_eq!(ctx0.position(), 1);
+    }
+    let mut ctx_s1 = ExecutionContext::new(&[], 12, &mut logits_ref, &mut kv_ref)
+        .unwrap()
+        .with_soft_prompt_embeds(&soft[8..16], 1, 8)
+        .unwrap();
+    ctx_s1.advance_position(1).unwrap();
+    recipe.prefill_step(&mut ctx_s1, &gguf_file).unwrap();
+    for (idx, &tok) in tokens.iter().enumerate() {
+        let prompt_tok = [tok];
+        let mut ctx_t =
+            ExecutionContext::new(&prompt_tok, 12, &mut logits_ref, &mut kv_ref).unwrap();
+        ctx_t.advance_position(2 + idx).unwrap();
+        recipe.prefill_step(&mut ctx_t, &gguf_file).unwrap();
+    }
+    let mut ctx_last = ExecutionContext::new(&[], 12, &mut logits_ref, &mut kv_ref).unwrap();
+    ctx_last.advance_position(6).unwrap();
+    ctx_last.prepare_decode(9).unwrap();
+    recipe.decode_step(&mut ctx_last, &gguf_file).unwrap();
+
+    for (idx, (&a, &b)) in logits_batched.iter().zip(logits_ref.iter()).enumerate() {
+        assert!(
+            (a - b).abs() < 1e-4,
+            "batched vs sequential prefill+decode diverged at logit {idx}: {a} vs {b}"
+        );
+    }
+}
+
+#[test]
+fn test_gemma_model_cache_no_stale_hit_across_distinct_models() {
+    let mut recipe = tiny_gemma3_recipe(1);
+    recipe.use_unit_offset_norm = false;
+
+    let mut weights_a = MapWeights::new();
+    populate_dense_gemma_weights(&mut weights_a, DenseWeightSpec::tiny(1));
+    let mut weights_b = MapWeights::new();
+    populate_dense_gemma_weights(&mut weights_b, DenseWeightSpec::tiny(1));
+    weights_b.insert_f32("output_norm.weight", &[8], &[2.5; 8]);
+
+    let mut logits_a = vec![0.0_f32; 16];
+    let mut kv_a = vec![0.0_f32; 64];
+    let mut ctx_a = ExecutionContext::new(&[1, 2], 8, &mut logits_a, &mut kv_a).unwrap();
+    recipe.prefill_step(&mut ctx_a, &weights_a).unwrap();
+
+    let mut logits_b = vec![0.0_f32; 16];
+    let mut kv_b = vec![0.0_f32; 64];
+    let mut ctx_b = ExecutionContext::new(&[1, 2], 8, &mut logits_b, &mut kv_b).unwrap();
+    recipe.prefill_step(&mut ctx_b, &weights_b).unwrap();
+
+    let diff = logits_a
+        .iter()
+        .zip(logits_b.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        diff > 1e-3,
+        "distinct models must not reuse stale cached norm weights"
+    );
+}
+
+#[test]
+fn test_q8_0_batched_prefill_and_prequant_decode_parity() {
+    let mut recipe = tiny_gemma3_recipe(1);
+    recipe.hidden_dim = 32;
+    recipe.ffn_dim = 32;
+    recipe.n_heads_q = 2;
+    recipe.n_heads_kv = 1;
+    recipe.head_dim = 16;
+    recipe.vocab_size = 16;
+    recipe.sliding_window = 8;
+    recipe.use_unit_offset_norm = false;
+
+    let mut weights = MapWeights::new();
+    let spec = DenseWeightSpec {
+        num_layers: 1,
+        hidden_dim: 32,
+        ffn_dim: 32,
+        n_heads_q: 2,
+        n_heads_kv: 1,
+        head_dim: 16,
+        vocab_size: 16,
+        use_qk_norm: true,
+        include_explicit_output: true,
+    };
+    populate_dense_gemma_weights(&mut weights, spec);
+    // Upgrade Q/K/V/O and gate/up/down to Q8_0 (hidden_dim=32 = 1 block per row) to exercise
+    // QuantizedInputQ8_0 sharing in decode and matmul_quant_parallel in batched prefill.
+    let q8_32x32 = (0..32)
+        .flat_map(|r| encode_q8_0_row(i8::try_from((r % 7) + 1).unwrap(), 0x2C00, 1))
+        .collect::<Vec<_>>();
+    let q8_32x16 = (0..16)
+        .flat_map(|r| encode_q8_0_row(i8::try_from((r % 5) + 1).unwrap(), 0x2C00, 1))
+        .collect::<Vec<_>>();
+    weights.insert_raw(
+        "blk.0.attn_q.weight",
+        QuantType::Q8_0,
+        &[32, 32],
+        q8_32x32.clone(),
+    );
+    weights.insert_raw(
+        "blk.0.attn_k.weight",
+        QuantType::Q8_0,
+        &[32, 16],
+        q8_32x16.clone(),
+    );
+    weights.insert_raw("blk.0.attn_v.weight", QuantType::Q8_0, &[32, 16], q8_32x16);
+    weights.insert_raw(
+        "blk.0.attn_output.weight",
+        QuantType::Q8_0,
+        &[32, 32],
+        q8_32x32.clone(),
+    );
+    weights.insert_raw(
+        "blk.0.ffn_gate.weight",
+        QuantType::Q8_0,
+        &[32, 32],
+        q8_32x32.clone(),
+    );
+    weights.insert_raw(
+        "blk.0.ffn_up.weight",
+        QuantType::Q8_0,
+        &[32, 32],
+        q8_32x32.clone(),
+    );
+    weights.insert_raw(
+        "blk.0.ffn_down.weight",
+        QuantType::Q8_0,
+        &[32, 32],
+        q8_32x32,
+    );
+
+    let tokens = [1_u32, 3, 5, 7];
+    let mut logits_batched = vec![0.0_f32; 16];
+    let mut kv_batched = vec![0.0_f32; 2 * 8 * 16];
+    let mut ctx_batched =
+        ExecutionContext::new(&tokens, 8, &mut logits_batched, &mut kv_batched).unwrap();
+    recipe
+        .prefill_step(&mut ctx_batched, &weights)
+        .expect("Q8_0 batched prefill succeeds");
+    ctx_batched.prepare_decode(9).unwrap();
+    recipe
+        .decode_step(&mut ctx_batched, &weights)
+        .expect("Q8_0 prequant decode succeeds");
+
+    let mut logits_seq = vec![0.0_f32; 16];
+    let mut kv_seq = vec![0.0_f32; 2 * 8 * 16];
+    for (idx, &tok) in tokens.iter().enumerate() {
+        let one = [tok];
+        let mut ctx_t = ExecutionContext::new(&one, 8, &mut logits_seq, &mut kv_seq).unwrap();
+        ctx_t.advance_position(idx).unwrap();
+        recipe.prefill_step(&mut ctx_t, &weights).unwrap();
+    }
+    let mut ctx_dec = ExecutionContext::new(&[], 8, &mut logits_seq, &mut kv_seq).unwrap();
+    ctx_dec.advance_position(tokens.len()).unwrap();
+    ctx_dec.prepare_decode(9).unwrap();
+    recipe.decode_step(&mut ctx_dec, &weights).unwrap();
+
+    for (idx, (&a, &b)) in logits_batched.iter().zip(logits_seq.iter()).enumerate() {
+        assert!(a.is_finite() && b.is_finite());
+        assert!(
+            (a - b).abs() < 1e-4,
+            "Q8_0 batched prefill vs M=1 sequential diverged at logit {idx}: {a} vs {b}"
+        );
     }
 }
