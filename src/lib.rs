@@ -2298,8 +2298,7 @@ fn execute_gemma_token_cached(
         }
     };
 
-    for layer in 0..cfg.num_layers {
-        let layer_norms = &cache.layers[layer];
+    for (layer, layer_norms) in cache.layers.iter().enumerate().take(cfg.num_layers) {
         run_attention_sublayer_cached(cfg, layer, step, layer_norms, scratch, kv_cache, weights)?;
         run_ffn_and_ple_sublayers_cached(
             cfg,
@@ -2568,8 +2567,7 @@ fn execute_gemma_prefill_chunk(
         }
     }
 
-    for layer in 0..cfg.num_layers {
-        let layer_norms = &cache.layers[layer];
+    for (layer, layer_norms) in cache.layers.iter().enumerate().take(cfg.num_layers) {
         run_prefill_layer_attention(
             cfg,
             layer,
