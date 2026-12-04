@@ -188,7 +188,12 @@ pub fn matvec_any(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> R
     validate_matvec_shape(weights, out.len(), input.len())?;
 
     #[cfg(not(miri))]
-    if out.len() >= 64 && weights.shape().len() == 2 && weights.quant() != QuantType::I2_S {
+    if out.len() >= 64
+        && weights.shape().len() == 2
+        && weights.quant() != QuantType::I2_S
+        && !(cfg!(feature = "with-kernels")
+            && matches!(weights.quant(), QuantType::F16 | QuantType::BF16))
+    {
         let cols = input.len();
         let rows = out.len();
         let shape = weights.shape();
