@@ -3,9 +3,12 @@
 
 use jero_core::{K3Error, ModelWeights, QuantType, TensorView};
 use jero_kernels_rvv::{
-    BaselineKernel, VectorKernel, dequantize_token_row, dot_product_f32_scalar, vec_dot_bf16,
-    vec_dot_f16, vec_dot_i2_s, vec_dot_iq4_nl, vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0,
-    vec_dot_q4_1, vec_dot_q5_0, vec_dot_q5_1, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
+    BaselineKernel, Q8_0_BLOCK_ELEMENTS, Q8_K_BLOCK_ELEMENTS, QuantizedInputQ8_0,
+    QuantizedInputQ8K, VectorKernel, dequantize_token_row, matmul_quant_parallel,
+    matvec_prequant_i2_s, matvec_prequant_q4_0, matvec_prequant_q4_k, matvec_prequant_q5_0,
+    matvec_prequant_q5_k, matvec_prequant_q6_k, matvec_prequant_q8_0, vec_dot_bf16, vec_dot_f16,
+    vec_dot_i2_s, vec_dot_iq4_nl, vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1,
+    vec_dot_q5_0, vec_dot_q5_1, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
 };
 
 pub(crate) const TOKEN_EMBD_ALIASES: &[&str] = &[
@@ -289,23 +292,149 @@ fn matvec_f32(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> Resul
         ));
     }
 
-    let mut row_buf = vec![0.0_f32; cols];
+    let mut chunk_buf = [0.0_f32; 256];
+    let kernel = BaselineKernel::new();
     for (r, out_slot) in out.iter_mut().enumerate() {
         let base = r * cols * size_of::<f32>();
-        for (c, slot) in row_buf.iter_mut().enumerate() {
-            let off = base + c * size_of::<f32>();
-            let val = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-            if !val.is_finite() {
-                return Err(tensor_bounds_err(
-                    weights,
-                    format!("non-finite F32 element ({val}) at row {r}, col {c}"),
-                ));
+        let mut row_sum = 0.0_f32;
+        let mut col = 0_usize;
+        while col < cols {
+            let n = (cols - col).min(chunk_buf.len());
+            for (i, slot) in chunk_buf[..n].iter_mut().enumerate() {
+                let off = base + (col + i) * size_of::<f32>();
+                let val = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                if !val.is_finite() {
+                    return Err(tensor_bounds_err(
+                        weights,
+                        format!("non-finite F32 element ({val}) at row {r}, col {}", col + i),
+                    ));
+                }
+                *slot = val;
             }
-            *slot = val;
+            row_sum += kernel.dot_product_f32(&chunk_buf[..n], &input[col..col + n]);
+            col += n;
         }
-        *out_slot = dot_product_f32_scalar(&row_buf, input);
+        *out_slot = row_sum;
     }
     Ok(())
+}
+
+const fn needs_q8k_prequant(quant: QuantType) -> bool {
+    matches!(quant, QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K)
+}
+
+const fn needs_q8_0_prequant(quant: QuantType) -> bool {
+    matches!(
+        quant,
+        QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0 | QuantType::I2_S
+    )
+}
+
+pub(crate) fn prepare_prequant_for_views(
+    input: &[f32],
+    views: &[&TensorView<'_>],
+    q8k: &mut QuantizedInputQ8K,
+    q8_0: &mut QuantizedInputQ8_0,
+) -> Result<(bool, bool), K3Error> {
+    let want_q8k = input.len() % Q8_K_BLOCK_ELEMENTS == 0
+        && views.iter().any(|v| needs_q8k_prequant(v.quant()));
+    if want_q8k {
+        q8k.quantize_into(input)?;
+    }
+    let want_q8_0 = input.len() % Q8_0_BLOCK_ELEMENTS == 0
+        && views.iter().any(|v| needs_q8_0_prequant(v.quant()));
+    if want_q8_0 {
+        q8_0.quantize_into(input)?;
+    }
+    Ok((want_q8k, want_q8_0))
+}
+
+pub(crate) fn matvec_prequant_any(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &[f32],
+    q8k: Option<&QuantizedInputQ8K>,
+    q8_0: Option<&QuantizedInputQ8_0>,
+) -> Result<(), K3Error> {
+    if out.is_empty() || input.is_empty() {
+        return Err(tensor_bounds_err(
+            weights,
+            "matvec output and input slices cannot be empty",
+        ));
+    }
+    validate_matvec_shape(weights, out.len(), input.len())?;
+
+    match weights.quant() {
+        QuantType::Q4_K_M if q8k.is_some() => {
+            if let Some(buf) = q8k {
+                return matvec_prequant_q4_k(out, weights, buf);
+            }
+        }
+        QuantType::Q5_K if q8k.is_some() => {
+            if let Some(buf) = q8k {
+                return matvec_prequant_q5_k(out, weights, buf);
+            }
+        }
+        QuantType::Q6_K if q8k.is_some() => {
+            if let Some(buf) = q8k {
+                return matvec_prequant_q6_k(out, weights, buf);
+            }
+        }
+        QuantType::Q8_0 if q8_0.is_some() => {
+            if let Some(buf) = q8_0 {
+                return matvec_prequant_q8_0(out, weights, buf);
+            }
+        }
+        QuantType::Q4_0 if q8_0.is_some() => {
+            if let Some(buf) = q8_0 {
+                return matvec_prequant_q4_0(out, weights, buf);
+            }
+        }
+        QuantType::Q5_0 if q8_0.is_some() => {
+            if let Some(buf) = q8_0 {
+                return matvec_prequant_q5_0(out, weights, buf);
+            }
+        }
+        QuantType::I2_S if q8_0.is_some() => {
+            if let Some(buf) = q8_0 {
+                return matvec_prequant_i2_s(out, weights, buf);
+            }
+        }
+        _ => {}
+    }
+
+    matvec_any(out, weights, input)
+}
+
+pub(crate) fn matmul_any(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    inputs: &[f32],
+    m: usize,
+) -> Result<(), K3Error> {
+    if m == 0 || out.is_empty() || inputs.is_empty() {
+        return Err(tensor_bounds_err(
+            weights,
+            "matmul batch, output, and input slices cannot be empty",
+        ));
+    }
+    if out.len() % m != 0 || inputs.len() % m != 0 {
+        return Err(tensor_bounds_err(
+            weights,
+            format!(
+                "matmul buffer lengths (out={}, in={}) not divisible by m={m}",
+                out.len(),
+                inputs.len()
+            ),
+        ));
+    }
+    let out_dim = out.len() / m;
+    let in_dim = inputs.len() / m;
+    validate_matvec_shape(weights, out_dim, in_dim)?;
+    if m == 1 {
+        return matvec_any(out, weights, inputs);
+    }
+    matmul_quant_parallel(out, weights, inputs, m)
 }
 
 pub(crate) fn lookup_tensor_aliases<'w>(
@@ -601,12 +730,13 @@ pub(crate) fn require_layer_2d_matvec<'w>(
     validate_2d_matvec_view(view, arch, in_dim, out_dim)
 }
 
-pub(crate) fn embed_token_hidden(
+pub(crate) fn embed_token_hidden_into(
     arch: &str,
     token_id: u32,
-    hidden_dim: usize,
+    hidden: &mut [f32],
     weights: &dyn ModelWeights,
-) -> Result<Vec<f32>, K3Error> {
+) -> Result<(), K3Error> {
+    let hidden_dim = hidden.len();
     let embd = lookup_tensor_aliases(weights, TOKEN_EMBD_ALIASES)?;
     if !is_supported_gemma_quant(embd.quant()) {
         return Err(K3Error::unsupported_tensor_quant(
@@ -650,8 +780,7 @@ pub(crate) fn embed_token_hidden(
         ));
     }
 
-    let mut hidden = vec![0.0_f32; hidden_dim];
-    dequantize_token_row(&embd, token_idx, &mut hidden)?;
+    dequantize_token_row(&embd, token_idx, hidden)?;
     for (idx, val) in hidden.iter().enumerate() {
         if !val.is_finite() {
             return Err(tensor_bounds_err(
@@ -666,8 +795,20 @@ pub(crate) fn embed_token_hidden(
         reason = "hidden_dim fits comfortably in f32"
     )]
     let scale = (hidden_dim as f32).sqrt();
-    for v in &mut hidden {
+    for v in hidden {
         *v *= scale;
     }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn embed_token_hidden(
+    arch: &str,
+    token_id: u32,
+    hidden_dim: usize,
+    weights: &dyn ModelWeights,
+) -> Result<Vec<f32>, K3Error> {
+    let mut hidden = vec![0.0_f32; hidden_dim];
+    embed_token_hidden_into(arch, token_id, &mut hidden, weights)?;
     Ok(hidden)
 }

@@ -14,6 +14,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod cache;
 mod weights;
 
 #[cfg(test)]
@@ -24,17 +25,19 @@ use jero_core::{
     SafeTensorsFile, TensorDescriptor, TensorView,
 };
 use jero_kernels_rvv::{
-    apply_rope_inplace, dequantize_token_row, geglu_f32, gqa_causal_attention_f32,
-    logit_softcap_tanh_inplace, qk_norm_inplace, rmsnorm_unit_offset,
+    AttentionMaskConfig, BaselineKernel, RopeScalingConfig, VectorKernel, apply_rope_inplace,
+    dequantize_token_row, geglu_f32, gqa_causal_attention_prefill_f32, logit_softcap_tanh_inplace,
+    rmsnorm_unit_offset,
 };
 
+use cache::{GemmaDecodeScratch, GemmaModelCache, get_or_build_model_cache};
 pub use weights::matvec_any;
 use weights::{
     OUTPUT_HEAD_ALIASES, OUTPUT_NORM_ALIASES, PLE_EMBD_ALIASES, TOKEN_EMBD_ALIASES, capability_err,
-    decode_1d_f32_strict, embed_token_hidden, is_supported_gemma_quant, lookup_layer_tensor,
-    lookup_tensor_aliases, missing_tensor_err, require_1d_f32, require_layer_1d_f32,
-    require_layer_2d_matvec, tensor_bounds_err, try_lookup_layer_tensor, try_lookup_tensor_aliases,
-    validate_2d_matvec_view,
+    embed_token_hidden_into, is_supported_gemma_quant, lookup_layer_tensor, lookup_tensor_aliases,
+    matmul_any, matvec_prequant_any, missing_tensor_err, prepare_prequant_for_views,
+    require_1d_f32, require_layer_1d_f32, require_layer_2d_matvec, tensor_bounds_err,
+    try_lookup_layer_tensor, try_lookup_tensor_aliases, validate_2d_matvec_view,
 };
 
 /// Canonical crate identifier for this architecture recipe package.
@@ -382,6 +385,42 @@ pub fn dispatch_sparse_moe_layer(
     experts: &[ExpertWeights<'_>],
     top_k: usize,
 ) -> Result<(), K3Error> {
+    let mut scratch = MoEScratch::new(hidden.len());
+    dispatch_sparse_moe_layer_with_scratch(out, hidden, router_weight, experts, top_k, &mut scratch)
+}
+
+struct MoEScratch {
+    router_logits: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    act: Vec<f32>,
+    expert_out: Vec<f32>,
+    q8k: jero_kernels_rvv::QuantizedInputQ8K,
+    q8_0: jero_kernels_rvv::QuantizedInputQ8_0,
+}
+
+impl MoEScratch {
+    fn new(hidden_dim: usize) -> Self {
+        Self {
+            router_logits: Vec::new(),
+            gate: Vec::new(),
+            up: Vec::new(),
+            act: Vec::new(),
+            expert_out: vec![0.0_f32; hidden_dim],
+            q8k: jero_kernels_rvv::QuantizedInputQ8K::with_capacity_elements(hidden_dim),
+            q8_0: jero_kernels_rvv::QuantizedInputQ8_0::with_capacity_elements(hidden_dim),
+        }
+    }
+}
+
+fn dispatch_sparse_moe_layer_with_scratch(
+    out: &mut [f32],
+    hidden: &[f32],
+    router_weight: &TensorView<'_>,
+    experts: &[ExpertWeights<'_>],
+    top_k: usize,
+    scratch: &mut MoEScratch,
+) -> Result<(), K3Error> {
     let hidden_dim = hidden.len();
     if hidden_dim == 0 || out.len() != hidden_dim {
         return Err(K3Error::TensorBoundsError {
@@ -406,9 +445,24 @@ pub fn dispatch_sparse_moe_layer(
     }
     let _ = validate_2d_matvec_view(*router_weight, "gemma4", hidden_dim, experts.len())?;
 
-    let mut router_logits = vec![0.0_f32; experts.len()];
-    matvec_any(&mut router_logits, router_weight, hidden)?;
-    for (idx, &val) in router_logits.iter().enumerate() {
+    scratch.router_logits.resize(experts.len(), 0.0_f32);
+    let mut prequant_views = Vec::with_capacity(1 + experts.len().min(top_k) * 2);
+    prequant_views.push(router_weight);
+    // Probe whether any expert needs Q8_K / Q8_0 so `hidden` is quantized at most once.
+    if let Some(first) = experts.first() {
+        prequant_views.push(&first.gate);
+        prequant_views.push(&first.up);
+    }
+    let (has_q8k, has_q8_0) =
+        prepare_prequant_for_views(hidden, &prequant_views, &mut scratch.q8k, &mut scratch.q8_0)?;
+    matvec_prequant_any(
+        &mut scratch.router_logits,
+        router_weight,
+        hidden,
+        has_q8k.then_some(&scratch.q8k),
+        has_q8_0.then_some(&scratch.q8_0),
+    )?;
+    for (idx, &val) in scratch.router_logits.iter().enumerate() {
         if !val.is_finite() {
             return Err(capability_err(
                 "gemma4",
@@ -417,8 +471,9 @@ pub fn dispatch_sparse_moe_layer(
         }
     }
 
-    let selected = select_top_k_experts(&router_logits, top_k, true);
+    let selected = select_top_k_experts(&scratch.router_logits, top_k, true);
     out.fill(0.0);
+    scratch.expert_out.resize(hidden_dim, 0.0_f32);
 
     for (expert_idx, gate_weight) in selected {
         let exp = &experts[expert_idx];
@@ -436,18 +491,37 @@ pub fn dispatch_sparse_moe_layer(
         let _ = validate_2d_matvec_view(exp.up, "gemma4", hidden_dim, ffn_dim)?;
         let _ = validate_2d_matvec_view(exp.down, "gemma4", ffn_dim, hidden_dim)?;
 
-        let mut gate_buf = vec![0.0_f32; ffn_dim];
-        let mut up_buf = vec![0.0_f32; ffn_dim];
-        matvec_any(&mut gate_buf, &exp.gate, hidden)?;
-        matvec_any(&mut up_buf, &exp.up, hidden)?;
+        scratch.gate.resize(ffn_dim, 0.0_f32);
+        scratch.up.resize(ffn_dim, 0.0_f32);
+        scratch.act.resize(ffn_dim, 0.0_f32);
+        let (exp_q8k, exp_q8_0) = if !has_q8k && !has_q8_0 {
+            prepare_prequant_for_views(
+                hidden,
+                &[&exp.gate, &exp.up],
+                &mut scratch.q8k,
+                &mut scratch.q8_0,
+            )?
+        } else {
+            (has_q8k, has_q8_0)
+        };
+        matvec_prequant_any(
+            &mut scratch.gate,
+            &exp.gate,
+            hidden,
+            exp_q8k.then_some(&scratch.q8k),
+            exp_q8_0.then_some(&scratch.q8_0),
+        )?;
+        matvec_prequant_any(
+            &mut scratch.up,
+            &exp.up,
+            hidden,
+            exp_q8k.then_some(&scratch.q8k),
+            exp_q8_0.then_some(&scratch.q8_0),
+        )?;
+        geglu_f32(&mut scratch.act, &scratch.gate, &scratch.up)?;
+        matvec_any(&mut scratch.expert_out, &exp.down, &scratch.act)?;
 
-        let mut act_buf = vec![0.0_f32; ffn_dim];
-        geglu_f32(&mut act_buf, &gate_buf, &up_buf)?;
-
-        let mut expert_out = vec![0.0_f32; hidden_dim];
-        matvec_any(&mut expert_out, &exp.down, &act_buf)?;
-
-        for (dst, &src) in out.iter_mut().zip(expert_out.iter()) {
+        for (dst, &src) in out.iter_mut().zip(scratch.expert_out.iter()) {
             *dst += gate_weight * src;
         }
     }
@@ -486,8 +560,15 @@ pub struct GemmaRecipe {
     pub attn_logit_softcap: Option<f32>,
     /// Optional final LM-head logit softcapping (`30.0` on Gemma 2).
     pub final_logit_softcap: Option<f32>,
-    /// Enables per-head Q/K unit-offset normalization (`true` on Gemma 3).
+    /// Enables per-head Q/K normalization (`true` on Gemma 3).
     pub use_qk_norm: bool,
+    /// Whether `RMSNorm` / QK-norm weights use `(1.0 + w)` unit-offset (`true` on `SafeTensors`,
+    /// `false` on `GGUF` where `convert_hf_to_gguf.py` pre-folds `+1.0`).
+    pub use_unit_offset_norm: bool,
+    /// Optional linear `RoPE` scaling factor applied on global layers (`8.0` on Gemma 3 4B+).
+    pub rope_scaling_factor_global: Option<f32>,
+    /// Optional explicit attention score scale (`1.0 / sqrt(query_pre_attn_scalar)`).
+    pub attn_scale: Option<f32>,
 }
 
 impl Default for GemmaRecipe {
@@ -516,6 +597,9 @@ impl GemmaRecipe {
             attn_logit_softcap: Some(50.0),
             final_logit_softcap: Some(30.0),
             use_qk_norm: false,
+            use_unit_offset_norm: true,
+            rope_scaling_factor_global: None,
+            attn_scale: None,
         }
     }
 
@@ -538,6 +622,9 @@ impl GemmaRecipe {
             attn_logit_softcap: None,
             final_logit_softcap: None,
             use_qk_norm: true,
+            use_unit_offset_norm: true,
+            rope_scaling_factor_global: None,
+            attn_scale: None,
         }
     }
 
@@ -560,6 +647,9 @@ impl GemmaRecipe {
             attn_logit_softcap: None,
             final_logit_softcap: None,
             use_qk_norm: true,
+            use_unit_offset_norm: true,
+            rope_scaling_factor_global: None,
+            attn_scale: None,
         }
     }
 
@@ -637,6 +727,8 @@ impl GemmaRecipe {
     /// Returns [`K3Error::CapabilityMismatch`] if the model architecture is unsupported.
     pub fn from_gguf(gguf: &GgufFile<'_>) -> Result<Self, K3Error> {
         let mut recipe = Self::from_metadata(gguf.metadata())?;
+        // llama.cpp `convert_hf_to_gguf.py` pre-folds `+1.0` into Gemma 2/3 norm tensors.
+        recipe.use_unit_offset_norm = false;
         let local_key = format!("{}.rope.freq_base_local", gguf.architecture());
         if let Some(local_theta) = gguf
             .metadata_value(&local_key)
@@ -645,6 +737,12 @@ impl GemmaRecipe {
             .filter(|v| v.is_finite() && *v > 0.0)
         {
             recipe.rope_freq_base_local = local_theta;
+        }
+        if let Some(factor) = parse_gguf_linear_rope_factor(gguf) {
+            recipe.rope_scaling_factor_global = Some(factor);
+        }
+        if let Some(scale) = parse_gguf_attn_scale(gguf) {
+            recipe.attn_scale = Some(scale);
         }
         Ok(recipe)
     }
@@ -656,6 +754,7 @@ impl GemmaRecipe {
     /// Returns [`K3Error::CapabilityMismatch`] if the model architecture is unsupported.
     pub fn from_safetensors(st: &SafeTensorsFile<'_>) -> Result<Self, K3Error> {
         let mut recipe = Self::from_metadata(st.metadata())?;
+        recipe.use_unit_offset_norm = true;
         let arch_local_key = format!("{}.rope.freq_base_local", st.architecture());
         if let Some(local_theta) = parse_st_f32(
             st,
@@ -666,6 +765,12 @@ impl GemmaRecipe {
             ],
         ) {
             recipe.rope_freq_base_local = local_theta;
+        }
+        if let Some(factor) = parse_st_linear_rope_factor(st) {
+            recipe.rope_scaling_factor_global = Some(factor);
+        }
+        if let Some(scale) = parse_st_attn_scale(st) {
+            recipe.attn_scale = Some(scale);
         }
         if let Some(cap) = parse_st_f32(st, &["attn_logit_softcapping"]) {
             recipe.attn_logit_softcap = Some(cap);
@@ -708,10 +813,13 @@ impl GemmaRecipe {
             rms_eps: self.rms_eps,
             rope_freq_base_local: self.rope_freq_base_local,
             rope_freq_base_global: self.rope_freq_base_global,
+            rope_scaling_factor_global: self.rope_scaling_factor_global,
             sliding_window: self.sliding_window,
+            attn_scale: self.attn_scale,
             attn_logit_softcap: self.attn_logit_softcap,
             final_logit_softcap: self.final_logit_softcap,
             use_qk_norm: self.use_qk_norm,
+            use_unit_offset_norm: self.use_unit_offset_norm,
             ple_dim: None,
             num_experts: None,
             num_experts_per_tok: None,
@@ -752,6 +860,14 @@ pub struct Gemma4Recipe {
     pub num_experts: Option<usize>,
     /// Optional Sparse `MoE` active expert count per token (`8` for `Gemma-4-26B-A4B`).
     pub num_experts_per_tok: Option<usize>,
+    /// Whether `RMSNorm` weights use `(1.0 + w)` unit-offset (`false` for `Gemma4RMSNorm`).
+    pub use_unit_offset_norm: bool,
+    /// Optional linear `RoPE` scaling factor applied on global layers.
+    pub rope_scaling_factor_global: Option<f32>,
+    /// Optional explicit attention score scale (`1.0 / sqrt(query_pre_attn_scalar)`).
+    pub attn_scale: Option<f32>,
+    /// Optional final LM-head logit softcapping (`30.0` when configured).
+    pub final_logit_softcap: Option<f32>,
 }
 
 impl Default for Gemma4Recipe {
@@ -780,6 +896,10 @@ impl Gemma4Recipe {
             ple_dim: None,
             num_experts: None,
             num_experts_per_tok: None,
+            use_unit_offset_norm: false,
+            rope_scaling_factor_global: None,
+            attn_scale: None,
+            final_logit_softcap: None,
         }
     }
 
@@ -878,6 +998,7 @@ impl Gemma4Recipe {
     /// Returns [`K3Error::CapabilityMismatch`] if the model architecture is unsupported.
     pub fn from_gguf(gguf: &GgufFile<'_>) -> Result<Self, K3Error> {
         let mut recipe = Self::from_metadata(gguf.metadata())?;
+        recipe.use_unit_offset_norm = false;
         let local_key = format!("{}.rope.freq_base_local", gguf.architecture());
         if let Some(local_theta) = gguf
             .metadata_value(&local_key)
@@ -886,6 +1007,12 @@ impl Gemma4Recipe {
             .filter(|v| v.is_finite() && *v > 0.0)
         {
             recipe.rope_freq_base_local = local_theta;
+        }
+        if let Some(factor) = parse_gguf_linear_rope_factor(gguf) {
+            recipe.rope_scaling_factor_global = Some(factor);
+        }
+        if let Some(scale) = parse_gguf_attn_scale(gguf) {
+            recipe.attn_scale = Some(scale);
         }
         if recipe.ple_dim.is_none()
             && let Some(ple_dim) = gguf
@@ -906,6 +1033,7 @@ impl Gemma4Recipe {
     /// Returns [`K3Error::CapabilityMismatch`] if the model architecture is unsupported.
     pub fn from_safetensors(st: &SafeTensorsFile<'_>) -> Result<Self, K3Error> {
         let mut recipe = Self::from_metadata(st.metadata())?;
+        recipe.use_unit_offset_norm = false;
         let arch_local_key = format!("{}.rope.freq_base_local", st.architecture());
         if let Some(local_theta) = parse_st_f32(
             st,
@@ -916,6 +1044,15 @@ impl Gemma4Recipe {
             ],
         ) {
             recipe.rope_freq_base_local = local_theta;
+        }
+        if let Some(factor) = parse_st_linear_rope_factor(st) {
+            recipe.rope_scaling_factor_global = Some(factor);
+        }
+        if let Some(scale) = parse_st_attn_scale(st) {
+            recipe.attn_scale = Some(scale);
+        }
+        if let Some(cap) = parse_st_f32(st, &["final_logit_softcapping"]) {
+            recipe.final_logit_softcap = Some(cap);
         }
         if recipe.ple_dim.is_none()
             && let Some(ple_dim) = parse_st_usize(st, &["per_layer_embedding_length", "ple_dim"])
@@ -953,10 +1090,13 @@ impl Gemma4Recipe {
             rms_eps: self.rms_eps,
             rope_freq_base_local: self.rope_freq_base_local,
             rope_freq_base_global: self.rope_freq_base_global,
+            rope_scaling_factor_global: self.rope_scaling_factor_global,
             sliding_window: self.sliding_window,
+            attn_scale: self.attn_scale,
             attn_logit_softcap: None,
-            final_logit_softcap: None,
+            final_logit_softcap: self.final_logit_softcap,
             use_qk_norm: true,
+            use_unit_offset_norm: self.use_unit_offset_norm,
             ple_dim: self.ple_dim,
             num_experts: self.num_experts,
             num_experts_per_tok: self.num_experts_per_tok,
@@ -1105,6 +1245,84 @@ fn parse_st_usize(st: &SafeTensorsFile<'_>, keys: &[&str]) -> Option<usize> {
     None
 }
 
+fn parse_gguf_linear_rope_factor(gguf: &GgufFile<'_>) -> Option<f32> {
+    let arch = gguf.architecture();
+    let type_key = format!("{arch}.rope.scaling.type");
+    let scaling_type = gguf
+        .metadata_value(&type_key)
+        .or_else(|| gguf.metadata_value("rope.scaling.type"))
+        .and_then(jero_core::GgufValue::as_str);
+    if let Some(ty) = scaling_type
+        && !ty.eq_ignore_ascii_case("linear")
+        && !ty.eq_ignore_ascii_case("none")
+    {
+        return None;
+    }
+    let factor_key = format!("{arch}.rope.scaling.factor");
+    gguf.metadata_value(&factor_key)
+        .or_else(|| gguf.metadata_value("rope.scaling.factor"))
+        .and_then(jero_core::GgufValue::as_f32)
+        .filter(|v| v.is_finite() && *v > 1.0)
+}
+
+fn parse_gguf_attn_scale(gguf: &GgufFile<'_>) -> Option<f32> {
+    let arch = gguf.architecture();
+    let scale_key = format!("{arch}.attention.scale");
+    if let Some(scale) = gguf
+        .metadata_value(&scale_key)
+        .or_else(|| gguf.metadata_value("attention.scale"))
+        .and_then(jero_core::GgufValue::as_f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return Some(scale);
+    }
+    let scalar_key = format!("{arch}.query_pre_attn_scalar");
+    gguf.metadata_value(&scalar_key)
+        .or_else(|| gguf.metadata_value("query_pre_attn_scalar"))
+        .and_then(jero_core::GgufValue::as_f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|scalar| 1.0_f32 / scalar.sqrt())
+}
+
+fn parse_st_linear_rope_factor(st: &SafeTensorsFile<'_>) -> Option<f32> {
+    let arch = st.architecture();
+    let type_key = format!("{arch}.rope.scaling.type");
+    for &key in &[
+        &type_key,
+        "rope.scaling.type",
+        "rope_scaling.rope_type",
+        "rope_scaling.type",
+    ] {
+        if let Some(ty) = st.metadata_value(key)
+            && !ty.trim().eq_ignore_ascii_case("linear")
+            && !ty.trim().eq_ignore_ascii_case("none")
+        {
+            return None;
+        }
+    }
+    let factor_key = format!("{arch}.rope.scaling.factor");
+    parse_st_f32(
+        st,
+        &[
+            &factor_key,
+            "rope.scaling.factor",
+            "rope_scaling.factor",
+            "rope_scaling_factor",
+        ],
+    )
+    .filter(|v| *v > 1.0)
+}
+
+fn parse_st_attn_scale(st: &SafeTensorsFile<'_>) -> Option<f32> {
+    let arch = st.architecture();
+    let scale_key = format!("{arch}.attention.scale");
+    if let Some(scale) = parse_st_f32(st, &[&scale_key, "attention.scale"]) {
+        return Some(scale);
+    }
+    let scalar_key = format!("{arch}.query_pre_attn_scalar");
+    parse_st_f32(st, &[&scalar_key, "query_pre_attn_scalar"]).map(|scalar| 1.0_f32 / scalar.sqrt())
+}
+
 fn extract_layer_index(name: &str) -> Option<usize> {
     const PREFIXES: &[&str] = &[
         "blk.",
@@ -1246,10 +1464,13 @@ struct GemmaLayerConfig {
     rms_eps: f32,
     rope_freq_base_local: f32,
     rope_freq_base_global: f32,
+    rope_scaling_factor_global: Option<f32>,
     sliding_window: usize,
+    attn_scale: Option<f32>,
     attn_logit_softcap: Option<f32>,
     final_logit_softcap: Option<f32>,
     use_qk_norm: bool,
+    use_unit_offset_norm: bool,
     ple_dim: Option<usize>,
     num_experts: Option<usize>,
     num_experts_per_tok: Option<usize>,
@@ -1297,6 +1518,22 @@ impl GemmaLayerConfig {
                 "rms_eps and RoPE base frequencies must be finite and > 0",
             ));
         }
+        if let Some(factor) = self.rope_scaling_factor_global
+            && (!factor.is_finite() || factor <= 0.0)
+        {
+            return Err(capability_err(
+                arch,
+                format!("rope_scaling_factor_global ({factor}) must be finite and > 0"),
+            ));
+        }
+        if let Some(scale) = self.attn_scale
+            && (!scale.is_finite() || scale <= 0.0)
+        {
+            return Err(capability_err(
+                arch,
+                format!("attn_scale ({scale}) must be finite and > 0"),
+            ));
+        }
         if let Some(cap) = self.attn_logit_softcap
             && (!cap.is_finite() || cap <= 0.0)
         {
@@ -1336,6 +1573,27 @@ impl GemmaLayerConfig {
             (layer + 1) % 6 == 0
         }
     }
+
+    fn rope_theta_and_scaling(self, layer: usize) -> (f32, Option<RopeScalingConfig>) {
+        if self.is_global_layer(layer) {
+            let scaling = self
+                .rope_scaling_factor_global
+                .filter(|&f| f > 1.0)
+                .map(|factor| RopeScalingConfig::Linear { factor });
+            (self.rope_freq_base_global, scaling)
+        } else {
+            (self.rope_freq_base_local, None)
+        }
+    }
+
+    fn effective_attn_scale(self) -> f32 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "head_dim fits comfortably in f32"
+        )]
+        self.attn_scale
+            .unwrap_or_else(|| 1.0_f32 / (self.head_dim as f32).sqrt())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1349,6 +1607,8 @@ struct StepPosition {
     pos: usize,
     seq_len: usize,
 }
+
+const PREFILL_CHUNK_TOKENS: usize = 64;
 
 fn validate_kv_capacity(
     cfg: GemmaLayerConfig,
@@ -1434,160 +1694,277 @@ fn load_attention_views(
     })
 }
 
-fn apply_optional_qk_norm(
-    cfg: GemmaLayerConfig,
-    layer: usize,
-    q: &mut [f32],
-    k: &mut [f32],
-    weights: &dyn ModelWeights,
-) -> Result<(), K3Error> {
-    if !cfg.use_qk_norm {
-        return Ok(());
-    }
-    let qk_norm_q = require_layer_1d_f32(
-        weights,
-        cfg.architecture,
-        layer,
-        "attn_q_norm.weight",
-        &["self_attn.q_norm.weight"],
-        cfg.head_dim,
-    )?;
-    let qk_norm_k = require_layer_1d_f32(
-        weights,
-        cfg.architecture,
-        layer,
-        "attn_k_norm.weight",
-        &["self_attn.k_norm.weight"],
-        cfg.head_dim,
-    )?;
-    qk_norm_inplace(q, cfg.head_dim, &qk_norm_q, cfg.rms_eps)?;
-    qk_norm_inplace(k, cfg.head_dim, &qk_norm_k, cfg.rms_eps)
+fn apply_norm(out: &mut [f32], input: &[f32], weight: &[f32], eps: f32) -> Result<(), K3Error> {
+    BaselineKernel::new().rmsnorm(out, input, weight, eps)
 }
 
-fn compute_layer_kv_attention(
+fn apply_cached_qk_norm(
+    cfg: GemmaLayerConfig,
+    layer_norms: &cache::CachedLayerNorms,
+    q: &mut [f32],
+    k: &mut [f32],
+    head_tmp: &mut [f32],
+) -> Result<(), K3Error> {
+    let (Some(q_w), Some(k_w)) = (&layer_norms.q, &layer_norms.k) else {
+        return Ok(());
+    };
+    let kernel = BaselineKernel::new();
+    for head in q.chunks_exact_mut(cfg.head_dim) {
+        kernel.rmsnorm(head_tmp, head, q_w, cfg.rms_eps)?;
+        head.copy_from_slice(head_tmp);
+    }
+    for head in k.chunks_exact_mut(cfg.head_dim) {
+        kernel.rmsnorm(head_tmp, head, k_w, cfg.rms_eps)?;
+        head.copy_from_slice(head_tmp);
+    }
+    Ok(())
+}
+
+fn apply_rope_tokens(
+    buf: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    start_pos: usize,
+    seq_len: usize,
+    theta: f32,
+    scaling: Option<&RopeScalingConfig>,
+) -> Result<(), K3Error> {
+    let stride = n_heads * head_dim;
+    for (offset, tok) in buf.chunks_exact_mut(stride).enumerate() {
+        apply_rope_inplace(tok, head_dim, start_pos + offset, seq_len, theta, scaling)?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "attention kernel needs layer, geometry, QKV slices, KV cache, and scratch"
+)]
+fn compute_layer_kv_attention_batched(
     cfg: GemmaLayerConfig,
     layer: usize,
-    step: StepPosition,
+    start_pos: usize,
+    m: usize,
     q: &[f32],
     k: &[f32],
     v: &[f32],
+    attn_out: &mut [f32],
     kv_cache: &mut [f32],
-) -> Result<Vec<f32>, K3Error> {
+    scores_scratch: &mut Vec<f32>,
+) -> Result<(), K3Error> {
     let q_dim = cfg.n_heads_q * cfg.head_dim;
     let kv_dim = cfg.n_heads_kv * cfg.head_dim;
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "head_dim fits comfortably in f32"
-    )]
-    let scale = 1.0_f32 / (cfg.head_dim as f32).sqrt();
-    let mut attn_out = vec![0.0_f32; q_dim];
-
-    let (layer_stride, capacity_slots) = validate_kv_capacity(cfg, kv_cache.len(), step.pos + 1)?;
+    let end_pos = start_pos + m;
+    let scale = cfg.effective_attn_scale();
+    let (layer_stride, capacity_slots) = validate_kv_capacity(cfg, kv_cache.len(), end_pos)?;
     let layer_start = layer * layer_stride;
+    if scores_scratch.len() < end_pos {
+        scores_scratch.resize(end_pos, 0.0_f32);
+    }
+
     if cfg.is_global_layer(layer) {
         let ring_elems = capacity_slots * kv_dim;
-        let active_len = step.pos + 1;
         let (k_ring, v_ring) =
             kv_cache[layer_start..layer_start + 2 * ring_elems].split_at_mut(ring_elems);
-        k_ring[step.pos * kv_dim..(step.pos + 1) * kv_dim].copy_from_slice(k);
-        v_ring[step.pos * kv_dim..(step.pos + 1) * kv_dim].copy_from_slice(v);
-        gqa_causal_attention_f32(
-            &mut attn_out,
+        k_ring[start_pos * kv_dim..end_pos * kv_dim].copy_from_slice(k);
+        v_ring[start_pos * kv_dim..end_pos * kv_dim].copy_from_slice(v);
+        let mask_cfg = AttentionMaskConfig::causal(start_pos, scale)
+            .with_logit_softcap(cfg.attn_logit_softcap);
+        gqa_causal_attention_prefill_f32(
+            attn_out,
             q,
-            &k_ring[..active_len * kv_dim],
-            &v_ring[..active_len * kv_dim],
+            &k_ring[..end_pos * kv_dim],
+            &v_ring[..end_pos * kv_dim],
+            m,
             cfg.n_heads_q,
             cfg.n_heads_kv,
             cfg.head_dim,
-            active_len,
-            scale,
-        )?;
+            end_pos,
+            mask_cfg,
+            scores_scratch,
+        )
     } else {
         let eff_win = cfg.sliding_window.min(capacity_slots);
-        let layer_kv = &mut kv_cache[layer_start..layer_start + 2 * eff_win * kv_dim];
-        let (k_slice, v_slice, active_len) =
-            write_and_slice_sliding_kv(layer_kv, step.pos, eff_win, kv_dim, k, v)?;
-        gqa_causal_attention_f32(
-            &mut attn_out,
-            q,
-            k_slice,
-            v_slice,
-            cfg.n_heads_q,
-            cfg.n_heads_kv,
-            cfg.head_dim,
-            active_len,
-            scale,
-        )?;
+        let ring_elems = eff_win * kv_dim;
+        let layer_kv = &mut kv_cache[layer_start..layer_start + 2 * ring_elems];
+        if end_pos <= eff_win {
+            let (k_ring, v_ring) = layer_kv.split_at_mut(ring_elems);
+            k_ring[start_pos * kv_dim..end_pos * kv_dim].copy_from_slice(k);
+            v_ring[start_pos * kv_dim..end_pos * kv_dim].copy_from_slice(v);
+            let mask_cfg = AttentionMaskConfig::causal(start_pos, scale)
+                .with_sliding_window(Some(eff_win))
+                .with_logit_softcap(cfg.attn_logit_softcap);
+            gqa_causal_attention_prefill_f32(
+                attn_out,
+                q,
+                &k_ring[..end_pos * kv_dim],
+                &v_ring[..end_pos * kv_dim],
+                m,
+                cfg.n_heads_q,
+                cfg.n_heads_kv,
+                cfg.head_dim,
+                end_pos,
+                mask_cfg,
+                scores_scratch,
+            )
+        } else {
+            for t in 0..m {
+                let (k_slice, v_slice, active_len) = write_and_slice_sliding_kv(
+                    layer_kv,
+                    start_pos + t,
+                    eff_win,
+                    kv_dim,
+                    &k[t * kv_dim..(t + 1) * kv_dim],
+                    &v[t * kv_dim..(t + 1) * kv_dim],
+                )?;
+                // All `active_len` entries inside the cyclic ring fall inside the active window.
+                let mask_cfg = AttentionMaskConfig::causal(active_len - 1, scale)
+                    .with_logit_softcap(cfg.attn_logit_softcap);
+                gqa_causal_attention_prefill_f32(
+                    &mut attn_out[t * q_dim..(t + 1) * q_dim],
+                    &q[t * q_dim..(t + 1) * q_dim],
+                    k_slice,
+                    v_slice,
+                    1,
+                    cfg.n_heads_q,
+                    cfg.n_heads_kv,
+                    cfg.head_dim,
+                    active_len,
+                    mask_cfg,
+                    scores_scratch,
+                )?;
+            }
+            Ok(())
+        }
     }
-
-    if let Some(cap) = cfg.attn_logit_softcap {
-        logit_softcap_tanh_inplace(&mut attn_out, cap);
-    }
-    Ok(attn_out)
 }
 
-fn run_attention_sublayer(
+fn add_optional_post_norm_residual(
+    hidden: &mut [f32],
+    delta: &[f32],
+    post_norm: Option<&[f32]>,
+    norm_tmp: &mut [f32],
+    hidden_dim: usize,
+    rms_eps: f32,
+) -> Result<(), K3Error> {
+    if let Some(w) = post_norm {
+        for (h_tok, (d_tok, n_tok)) in hidden.chunks_exact_mut(hidden_dim).zip(
+            delta
+                .chunks_exact(hidden_dim)
+                .zip(norm_tmp.chunks_exact_mut(hidden_dim)),
+        ) {
+            apply_norm(n_tok, d_tok, w, rms_eps)?;
+            for (h, &r) in h_tok.iter_mut().zip(n_tok.iter()) {
+                *h += r;
+            }
+        }
+    } else {
+        for (h, &r) in hidden.iter_mut().zip(delta.iter()) {
+            *h += r;
+        }
+    }
+    Ok(())
+}
+
+fn run_attention_sublayer_cached(
     cfg: GemmaLayerConfig,
     layer: usize,
     step: StepPosition,
-    hidden: &mut [f32],
+    layer_norms: &cache::CachedLayerNorms,
+    scratch: &mut GemmaDecodeScratch,
     kv_cache: &mut [f32],
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let hidden_dim = cfg.hidden_dim;
-    let attn_w = require_layer_1d_f32(
-        weights,
-        cfg.architecture,
-        layer,
-        "attn_norm.weight",
-        &["input_layernorm.weight"],
-        hidden_dim,
+    apply_norm(
+        &mut scratch.norm_hidden,
+        &scratch.hidden,
+        &layer_norms.attn,
+        cfg.rms_eps,
     )?;
-    let mut norm_hidden = vec![0.0_f32; hidden_dim];
-    rmsnorm_unit_offset(&mut norm_hidden, hidden, &attn_w, cfg.rms_eps)?;
 
     let views = load_attention_views(cfg, layer, weights)?;
-    let mut q = vec![0.0_f32; cfg.n_heads_q * cfg.head_dim];
-    let mut k = vec![0.0_f32; cfg.n_heads_kv * cfg.head_dim];
-    let mut v = vec![0.0_f32; cfg.n_heads_kv * cfg.head_dim];
-    matvec_any(&mut q, &views.q, &norm_hidden)?;
-    matvec_any(&mut k, &views.k, &norm_hidden)?;
-    matvec_any(&mut v, &views.v, &norm_hidden)?;
+    let (has_q8k, has_q8_0) = prepare_prequant_for_views(
+        &scratch.norm_hidden,
+        &[&views.q, &views.k, &views.v],
+        &mut scratch.q8k,
+        &mut scratch.q8_0,
+    )?;
+    let q8k_ref = has_q8k.then_some(&scratch.q8k);
+    let q8_0_ref = has_q8_0.then_some(&scratch.q8_0);
+    matvec_prequant_any(
+        &mut scratch.q,
+        &views.q,
+        &scratch.norm_hidden,
+        q8k_ref,
+        q8_0_ref,
+    )?;
+    matvec_prequant_any(
+        &mut scratch.k,
+        &views.k,
+        &scratch.norm_hidden,
+        q8k_ref,
+        q8_0_ref,
+    )?;
+    matvec_prequant_any(
+        &mut scratch.v,
+        &views.v,
+        &scratch.norm_hidden,
+        q8k_ref,
+        q8_0_ref,
+    )?;
 
-    apply_optional_qk_norm(cfg, layer, &mut q, &mut k, weights)?;
+    apply_cached_qk_norm(
+        cfg,
+        layer_norms,
+        &mut scratch.q,
+        &mut scratch.k,
+        &mut scratch.head_norm_tmp,
+    )?;
 
-    let rope_theta = if cfg.is_global_layer(layer) {
-        cfg.rope_freq_base_global
-    } else {
-        cfg.rope_freq_base_local
-    };
+    let (rope_theta, rope_scaling) = cfg.rope_theta_and_scaling(layer);
     let rope_seq = step.seq_len.max(step.pos + 1);
-    apply_rope_inplace(&mut q, cfg.head_dim, step.pos, rope_seq, rope_theta, None)?;
-    apply_rope_inplace(&mut k, cfg.head_dim, step.pos, rope_seq, rope_theta, None)?;
+    apply_rope_tokens(
+        &mut scratch.q,
+        cfg.n_heads_q,
+        cfg.head_dim,
+        step.pos,
+        rope_seq,
+        rope_theta,
+        rope_scaling.as_ref(),
+    )?;
+    apply_rope_tokens(
+        &mut scratch.k,
+        cfg.n_heads_kv,
+        cfg.head_dim,
+        step.pos,
+        rope_seq,
+        rope_theta,
+        rope_scaling.as_ref(),
+    )?;
 
-    let attn_out = compute_layer_kv_attention(cfg, layer, step, &q, &k, &v, kv_cache)?;
-
-    let mut proj_attn = vec![0.0_f32; hidden_dim];
-    matvec_any(&mut proj_attn, &views.o, &attn_out)?;
-
-    let residual_attn = if let Some(post_view) = try_lookup_layer_tensor(
-        weights,
+    compute_layer_kv_attention_batched(
+        cfg,
         layer,
-        "post_attention_norm.weight",
-        &["post_attention_layernorm.weight"],
-    )? {
-        let post_w = decode_1d_f32_strict(&post_view, cfg.architecture, hidden_dim)?;
-        let mut normed = vec![0.0_f32; hidden_dim];
-        rmsnorm_unit_offset(&mut normed, &proj_attn, &post_w, cfg.rms_eps)?;
-        normed
-    } else {
-        proj_attn
-    };
+        step.pos,
+        1,
+        &scratch.q,
+        &scratch.k,
+        &scratch.v,
+        &mut scratch.attn_out,
+        kv_cache,
+        &mut scratch.scores_scratch,
+    )?;
 
-    for (h, &r) in hidden.iter_mut().zip(residual_attn.iter()) {
-        *h += r;
-    }
-    Ok(())
+    matvec_any(&mut scratch.proj_attn, &views.o, &scratch.attn_out)?;
+    add_optional_post_norm_residual(
+        &mut scratch.hidden,
+        &scratch.proj_attn,
+        layer_norms.post_attn.as_deref(),
+        &mut scratch.norm_tmp,
+        hidden_dim,
+        cfg.rms_eps,
+    )
 }
 
 fn load_layer_sparse_moe_experts(
@@ -1697,20 +2074,19 @@ fn load_dense_ffn_views(
     })
 }
 
-struct PleLayerWeights<'a> {
+struct PleLayerViews<'a> {
     embd: TensorView<'a>,
     inp_gate: TensorView<'a>,
     proj: TensorView<'a>,
-    post_norm: Vec<f32>,
 }
 
-fn load_ple_layer_weights(
+fn load_ple_layer_views(
     cfg: GemmaLayerConfig,
     layer: usize,
     ple_dim: usize,
     weights: &dyn ModelWeights,
-) -> Result<PleLayerWeights<'_>, K3Error> {
-    Ok(PleLayerWeights {
+) -> Result<PleLayerViews<'_>, K3Error> {
+    Ok(PleLayerViews {
         embd: lookup_tensor_aliases(weights, PLE_EMBD_ALIASES)?,
         inp_gate: require_layer_2d_matvec(
             weights,
@@ -1730,37 +2106,58 @@ fn load_ple_layer_weights(
             ple_dim,
             cfg.hidden_dim,
         )?,
-        post_norm: require_layer_1d_f32(
-            weights,
-            cfg.architecture,
-            layer,
-            "per_layer_post_norm.weight",
-            &["post_per_layer_input_norm.weight"],
-            cfg.hidden_dim,
-        )?,
     })
 }
 
-fn run_ffn_and_ple_sublayers(
+fn apply_ple_residual_cached(
+    cfg: GemmaLayerConfig,
+    layer: usize,
+    ple_dim: usize,
+    token_id: u32,
+    hidden: &mut [f32],
+    ple_post_norm: &[f32],
+    views: &PleLayerViews<'_>,
+) -> Result<(), K3Error> {
+    let token_idx = usize::try_from(token_id)
+        .map_err(|_| tensor_bounds_err(&views.embd, "token_id exceeds usize range"))?;
+    let row_width = infer_ple_row_width(&views.embd, ple_dim, layer, token_idx)?;
+    let mut full_row = vec![0.0_f32; row_width];
+    dequantize_token_row(&views.embd, token_idx, &mut full_row)?;
+    let layer_start = layer * ple_dim;
+    let layer_ple = &full_row[layer_start..layer_start + ple_dim];
+
+    let mut gate_out = vec![0.0_f32; ple_dim];
+    matvec_any(&mut gate_out, &views.inp_gate, hidden)?;
+    let mut gated = vec![0.0_f32; ple_dim];
+    geglu_f32(&mut gated, &gate_out, layer_ple)?;
+    let mut proj_out = vec![0.0_f32; cfg.hidden_dim];
+    matvec_any(&mut proj_out, &views.proj, &gated)?;
+    let mut normed = vec![0.0_f32; cfg.hidden_dim];
+    apply_norm(&mut normed, &proj_out, ple_post_norm, cfg.rms_eps)?;
+    for (h, &delta) in hidden.iter_mut().zip(normed.iter()) {
+        *h += delta;
+    }
+    Ok(())
+}
+
+fn run_ffn_and_ple_sublayers_cached(
     cfg: GemmaLayerConfig,
     layer: usize,
     token_id: Option<u32>,
-    hidden: &mut [f32],
+    layer_norms: &cache::CachedLayerNorms,
+    scratch: &mut GemmaDecodeScratch,
+    moe_scratch: &mut MoEScratch,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let hidden_dim = cfg.hidden_dim;
-    let ffn_norm_w = require_layer_1d_f32(
-        weights,
-        cfg.architecture,
-        layer,
-        "ffn_norm.weight",
-        &["pre_feedforward_layernorm.weight"],
-        hidden_dim,
+    apply_norm(
+        &mut scratch.norm_hidden,
+        &scratch.hidden,
+        &layer_norms.ffn,
+        cfg.rms_eps,
     )?;
-    let mut norm_ffn_in = vec![0.0_f32; hidden_dim];
-    rmsnorm_unit_offset(&mut norm_ffn_in, hidden, &ffn_norm_w, cfg.rms_eps)?;
 
-    let ffn_out = if let (Some(n_exp), Some(top_k)) = (cfg.num_experts, cfg.num_experts_per_tok) {
+    if let (Some(n_exp), Some(top_k)) = (cfg.num_experts, cfg.num_experts_per_tok) {
         let router_view = lookup_layer_tensor(
             weights,
             layer,
@@ -1770,54 +2167,67 @@ fn run_ffn_and_ple_sublayers(
         let router_view =
             validate_2d_matvec_view(router_view, cfg.architecture, hidden_dim, n_exp)?;
         let experts = load_layer_sparse_moe_experts(cfg, layer, n_exp, weights)?;
-        let mut moe_out = vec![0.0_f32; hidden_dim];
-        dispatch_sparse_moe_layer(&mut moe_out, &norm_ffn_in, &router_view, &experts, top_k)?;
-        moe_out
+        dispatch_sparse_moe_layer_with_scratch(
+            &mut scratch.ffn_out,
+            &scratch.norm_hidden,
+            &router_view,
+            &experts,
+            top_k,
+            moe_scratch,
+        )?;
     } else {
         let views = load_dense_ffn_views(cfg, layer, weights)?;
-        let mut gate = vec![0.0_f32; cfg.ffn_dim];
-        let mut up = vec![0.0_f32; cfg.ffn_dim];
-        matvec_any(&mut gate, &views.gate, &norm_ffn_in)?;
-        matvec_any(&mut up, &views.up, &norm_ffn_in)?;
-        let mut geglu = vec![0.0_f32; cfg.ffn_dim];
-        geglu_f32(&mut geglu, &gate, &up)?;
-        let mut down = vec![0.0_f32; hidden_dim];
-        matvec_any(&mut down, &views.down, &geglu)?;
-        down
-    };
-
-    let ffn_residual = if let Some(post_view) = try_lookup_layer_tensor(
-        weights,
-        layer,
-        "post_ffw_norm.weight",
-        &["post_feedforward_layernorm.weight"],
-    )? {
-        let w = decode_1d_f32_strict(&post_view, cfg.architecture, hidden_dim)?;
-        let mut normed = vec![0.0_f32; hidden_dim];
-        rmsnorm_unit_offset(&mut normed, &ffn_out, &w, cfg.rms_eps)?;
-        normed
-    } else {
-        ffn_out
-    };
-
-    for (h, &r) in hidden.iter_mut().zip(ffn_residual.iter()) {
-        *h += r;
+        let (has_q8k, has_q8_0) = prepare_prequant_for_views(
+            &scratch.norm_hidden,
+            &[&views.gate, &views.up],
+            &mut scratch.q8k,
+            &mut scratch.q8_0,
+        )?;
+        let q8k_ref = has_q8k.then_some(&scratch.q8k);
+        let q8_0_ref = has_q8_0.then_some(&scratch.q8_0);
+        matvec_prequant_any(
+            &mut scratch.gate,
+            &views.gate,
+            &scratch.norm_hidden,
+            q8k_ref,
+            q8_0_ref,
+        )?;
+        matvec_prequant_any(
+            &mut scratch.up,
+            &views.up,
+            &scratch.norm_hidden,
+            q8k_ref,
+            q8_0_ref,
+        )?;
+        geglu_f32(&mut scratch.geglu, &scratch.gate, &scratch.up)?;
+        matvec_any(&mut scratch.ffn_out, &views.down, &scratch.geglu)?;
     }
 
-    if let Some(ple_dim) = cfg.ple_dim {
-        let ple = load_ple_layer_weights(cfg, layer, ple_dim, weights)?;
-        if let Some(tid) = token_id {
-            apply_gemma4_ple_residual(
-                hidden,
-                tid,
-                layer,
-                &ple.embd,
-                &ple.inp_gate,
-                &ple.proj,
-                &ple.post_norm,
-                cfg.rms_eps,
-            )?;
-        }
+    add_optional_post_norm_residual(
+        &mut scratch.hidden,
+        &scratch.ffn_out,
+        layer_norms.post_ffw.as_deref(),
+        &mut scratch.norm_tmp,
+        hidden_dim,
+        cfg.rms_eps,
+    )?;
+
+    if let Some(ple_dim) = cfg.ple_dim
+        && let Some(tid) = token_id
+    {
+        let views = load_ple_layer_views(cfg, layer, ple_dim, weights)?;
+        let post_norm = layer_norms.ple_post.as_deref().ok_or_else(|| {
+            missing_tensor_err("per_layer_post_norm.weight", "missing cached PLE post norm")
+        })?;
+        apply_ple_residual_cached(
+            cfg,
+            layer,
+            ple_dim,
+            tid,
+            &mut scratch.hidden,
+            post_norm,
+            &views,
+        )?;
     }
 
     Ok(())
@@ -1844,18 +2254,33 @@ fn project_lm_head(
     Ok(())
 }
 
-fn execute_gemma_token(
+struct GemmaTokenRun<'a, 'b> {
+    cache: &'a GemmaModelCache,
+    scratch: &'a mut GemmaDecodeScratch,
+    moe_scratch: &'a mut MoEScratch,
+    kv_cache: &'a mut [f32],
+    logits: Option<&'a mut [f32]>,
+    weights: &'b dyn ModelWeights,
+}
+
+fn execute_gemma_token_cached(
     cfg: GemmaLayerConfig,
     input: TokenInput<'_>,
     step: StepPosition,
-    kv_cache: &mut [f32],
-    logits: Option<&mut [f32]>,
-    weights: &dyn ModelWeights,
+    run: GemmaTokenRun<'_, '_>,
 ) -> Result<(), K3Error> {
-    let (token_id, mut hidden) = match input {
+    let GemmaTokenRun {
+        cache,
+        scratch,
+        moe_scratch,
+        kv_cache,
+        logits,
+        weights,
+    } = run;
+    let token_id = match input {
         TokenInput::TokenId(tid) => {
-            let h = embed_token_hidden(cfg.architecture, tid, cfg.hidden_dim, weights)?;
-            (Some(tid), h)
+            embed_token_hidden_into(cfg.architecture, tid, &mut scratch.hidden, weights)?;
+            Some(tid)
         }
         TokenInput::SoftEmbed(embed) => {
             if embed.len() != cfg.hidden_dim {
@@ -1868,27 +2293,302 @@ fn execute_gemma_token(
                     ),
                 ));
             }
-            (None, embed.to_vec())
+            scratch.hidden.copy_from_slice(embed);
+            None
         }
     };
 
-    for layer in 0..cfg.num_layers {
-        run_attention_sublayer(cfg, layer, step, &mut hidden, kv_cache, weights)?;
-        run_ffn_and_ple_sublayers(cfg, layer, token_id, &mut hidden, weights)?;
+    for (layer, layer_norms) in cache.layers.iter().enumerate().take(cfg.num_layers) {
+        run_attention_sublayer_cached(cfg, layer, step, layer_norms, scratch, kv_cache, weights)?;
+        run_ffn_and_ple_sublayers_cached(
+            cfg,
+            layer,
+            token_id,
+            layer_norms,
+            scratch,
+            moe_scratch,
+            weights,
+        )?;
     }
 
-    if let Some(logits_out) = logits {
-        let out_norm_w = require_1d_f32(
-            weights,
-            cfg.architecture,
-            OUTPUT_NORM_ALIASES,
-            cfg.hidden_dim,
+    if let Some(logits_out) = logits
+        && !logits_out.is_empty()
+    {
+        apply_norm(
+            &mut scratch.norm_hidden,
+            &scratch.hidden,
+            &cache.output_norm,
+            cfg.rms_eps,
         )?;
-        let mut normed_final = vec![0.0_f32; cfg.hidden_dim];
-        rmsnorm_unit_offset(&mut normed_final, &hidden, &out_norm_w, cfg.rms_eps)?;
-        if !logits_out.is_empty() {
-            project_lm_head(cfg, &normed_final, logits_out, weights)?;
+        project_lm_head(cfg, &scratch.norm_hidden, logits_out, weights)?;
+    }
+
+    Ok(())
+}
+
+struct GemmaBatchScratch {
+    hidden: Vec<f32>,
+    norm: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_out: Vec<f32>,
+    proj: Vec<f32>,
+    norm_tmp: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    geglu: Vec<f32>,
+    head_norm_tmp: Vec<f32>,
+    scores_scratch: Vec<f32>,
+    moe: MoEScratch,
+}
+
+impl GemmaBatchScratch {
+    fn new(cfg: GemmaLayerConfig, max_m: usize) -> Self {
+        let q_dim = cfg.n_heads_q * cfg.head_dim;
+        let kv_dim = cfg.n_heads_kv * cfg.head_dim;
+        let dense_ffn = if cfg.num_experts.is_none() {
+            cfg.ffn_dim
+        } else {
+            0
+        };
+        Self {
+            hidden: vec![0.0_f32; max_m * cfg.hidden_dim],
+            norm: vec![0.0_f32; max_m * cfg.hidden_dim],
+            q: vec![0.0_f32; max_m * q_dim],
+            k: vec![0.0_f32; max_m * kv_dim],
+            v: vec![0.0_f32; max_m * kv_dim],
+            attn_out: vec![0.0_f32; max_m * q_dim],
+            proj: vec![0.0_f32; max_m * cfg.hidden_dim],
+            norm_tmp: vec![0.0_f32; max_m * cfg.hidden_dim],
+            gate: vec![0.0_f32; max_m * dense_ffn],
+            up: vec![0.0_f32; max_m * dense_ffn],
+            geglu: vec![0.0_f32; max_m * dense_ffn],
+            head_norm_tmp: vec![0.0_f32; cfg.head_dim],
+            scores_scratch: Vec::new(),
+            moe: MoEScratch::new(cfg.hidden_dim),
         }
+    }
+}
+
+fn norm_batch_rows(
+    out: &mut [f32],
+    input: &[f32],
+    weight: &[f32],
+    width: usize,
+    eps: f32,
+) -> Result<(), K3Error> {
+    for (dst, src) in out.chunks_exact_mut(width).zip(input.chunks_exact(width)) {
+        apply_norm(dst, src, weight, eps)?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "batched attention sublayer requires layer geometry, step range, scratch, and KV cache"
+)]
+fn run_prefill_layer_attention(
+    cfg: GemmaLayerConfig,
+    layer: usize,
+    m: usize,
+    chunk_start_pos: usize,
+    total_seq_len: usize,
+    layer_norms: &cache::CachedLayerNorms,
+    bs: &mut GemmaBatchScratch,
+    kv_cache: &mut [f32],
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    let hidden_dim = cfg.hidden_dim;
+    let q_dim = cfg.n_heads_q * cfg.head_dim;
+    let kv_dim = cfg.n_heads_kv * cfg.head_dim;
+    let hidden = &mut bs.hidden[..m * hidden_dim];
+    let norm = &mut bs.norm[..m * hidden_dim];
+    let q = &mut bs.q[..m * q_dim];
+    let k = &mut bs.k[..m * kv_dim];
+    let v = &mut bs.v[..m * kv_dim];
+    let attn_out = &mut bs.attn_out[..m * q_dim];
+    let proj = &mut bs.proj[..m * hidden_dim];
+    let norm_tmp = &mut bs.norm_tmp[..m * hidden_dim];
+
+    norm_batch_rows(norm, hidden, &layer_norms.attn, hidden_dim, cfg.rms_eps)?;
+    let attn_views = load_attention_views(cfg, layer, weights)?;
+    matmul_any(q, &attn_views.q, norm, m)?;
+    matmul_any(k, &attn_views.k, norm, m)?;
+    matmul_any(v, &attn_views.v, norm, m)?;
+
+    apply_cached_qk_norm(cfg, layer_norms, q, k, &mut bs.head_norm_tmp)?;
+
+    let (rope_theta, rope_scaling) = cfg.rope_theta_and_scaling(layer);
+    apply_rope_tokens(
+        q,
+        cfg.n_heads_q,
+        cfg.head_dim,
+        chunk_start_pos,
+        total_seq_len,
+        rope_theta,
+        rope_scaling.as_ref(),
+    )?;
+    apply_rope_tokens(
+        k,
+        cfg.n_heads_kv,
+        cfg.head_dim,
+        chunk_start_pos,
+        total_seq_len,
+        rope_theta,
+        rope_scaling.as_ref(),
+    )?;
+
+    compute_layer_kv_attention_batched(
+        cfg,
+        layer,
+        chunk_start_pos,
+        m,
+        q,
+        k,
+        v,
+        attn_out,
+        kv_cache,
+        &mut bs.scores_scratch,
+    )?;
+    matmul_any(proj, &attn_views.o, attn_out, m)?;
+    add_optional_post_norm_residual(
+        hidden,
+        proj,
+        layer_norms.post_attn.as_deref(),
+        norm_tmp,
+        hidden_dim,
+        cfg.rms_eps,
+    )
+}
+
+fn run_prefill_layer_ffn_and_ple(
+    cfg: GemmaLayerConfig,
+    layer: usize,
+    inputs: &[TokenInput<'_>],
+    layer_norms: &cache::CachedLayerNorms,
+    bs: &mut GemmaBatchScratch,
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    let m = inputs.len();
+    let hidden_dim = cfg.hidden_dim;
+    let hidden = &mut bs.hidden[..m * hidden_dim];
+    let norm = &mut bs.norm[..m * hidden_dim];
+    let proj = &mut bs.proj[..m * hidden_dim];
+    let norm_tmp = &mut bs.norm_tmp[..m * hidden_dim];
+
+    norm_batch_rows(norm, hidden, &layer_norms.ffn, hidden_dim, cfg.rms_eps)?;
+    if let (Some(n_exp), Some(top_k)) = (cfg.num_experts, cfg.num_experts_per_tok) {
+        let router_view = lookup_layer_tensor(
+            weights,
+            layer,
+            "ffn_gate_inp.weight",
+            &["mlp.gate.weight", "mlp.router.weight", "router.weight"],
+        )?;
+        let router_view =
+            validate_2d_matvec_view(router_view, cfg.architecture, hidden_dim, n_exp)?;
+        let experts = load_layer_sparse_moe_experts(cfg, layer, n_exp, weights)?;
+        for t in 0..m {
+            dispatch_sparse_moe_layer_with_scratch(
+                &mut proj[t * hidden_dim..(t + 1) * hidden_dim],
+                &norm[t * hidden_dim..(t + 1) * hidden_dim],
+                &router_view,
+                &experts,
+                top_k,
+                &mut bs.moe,
+            )?;
+        }
+    } else {
+        let ffn_views = load_dense_ffn_views(cfg, layer, weights)?;
+        let gate = &mut bs.gate[..m * cfg.ffn_dim];
+        let up = &mut bs.up[..m * cfg.ffn_dim];
+        let geglu = &mut bs.geglu[..m * cfg.ffn_dim];
+        matmul_any(gate, &ffn_views.gate, norm, m)?;
+        matmul_any(up, &ffn_views.up, norm, m)?;
+        geglu_f32(geglu, gate, up)?;
+        matmul_any(proj, &ffn_views.down, geglu, m)?;
+    }
+
+    add_optional_post_norm_residual(
+        hidden,
+        proj,
+        layer_norms.post_ffw.as_deref(),
+        norm_tmp,
+        hidden_dim,
+        cfg.rms_eps,
+    )?;
+
+    if let Some(ple_dim) = cfg.ple_dim {
+        let views = load_ple_layer_views(cfg, layer, ple_dim, weights)?;
+        let post_norm = layer_norms.ple_post.as_deref().ok_or_else(|| {
+            missing_tensor_err("per_layer_post_norm.weight", "missing cached PLE post norm")
+        })?;
+        for (t, &inp) in inputs.iter().enumerate() {
+            if let TokenInput::TokenId(tid) = inp {
+                apply_ple_residual_cached(
+                    cfg,
+                    layer,
+                    ple_dim,
+                    tid,
+                    &mut hidden[t * hidden_dim..(t + 1) * hidden_dim],
+                    post_norm,
+                    &views,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "batched chunk execution carries prefill range, KV cache, and logits output"
+)]
+fn execute_gemma_prefill_chunk(
+    cfg: GemmaLayerConfig,
+    inputs: &[TokenInput<'_>],
+    chunk_start_pos: usize,
+    total_seq_len: usize,
+    cache: &GemmaModelCache,
+    bs: &mut GemmaBatchScratch,
+    kv_cache: &mut [f32],
+    logits_out: Option<&mut [f32]>,
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    let m = inputs.len();
+    let hidden_dim = cfg.hidden_dim;
+    for (t, &inp) in inputs.iter().enumerate() {
+        let dst = &mut bs.hidden[t * hidden_dim..(t + 1) * hidden_dim];
+        match inp {
+            TokenInput::TokenId(tid) => {
+                embed_token_hidden_into(cfg.architecture, tid, dst, weights)?;
+            }
+            TokenInput::SoftEmbed(embed) => dst.copy_from_slice(embed),
+        }
+    }
+
+    for (layer, layer_norms) in cache.layers.iter().enumerate().take(cfg.num_layers) {
+        run_prefill_layer_attention(
+            cfg,
+            layer,
+            m,
+            chunk_start_pos,
+            total_seq_len,
+            layer_norms,
+            bs,
+            kv_cache,
+            weights,
+        )?;
+        run_prefill_layer_ffn_and_ple(cfg, layer, inputs, layer_norms, bs, weights)?;
+    }
+
+    if let Some(logits) = logits_out
+        && !logits.is_empty()
+    {
+        let last_hidden = &bs.hidden[(m - 1) * hidden_dim..m * hidden_dim];
+        let normed_last = &mut bs.norm[..hidden_dim];
+        apply_norm(normed_last, last_hidden, &cache.output_norm, cfg.rms_eps)?;
+        project_lm_head(cfg, normed_last, logits, weights)?;
     }
 
     Ok(())
@@ -1945,6 +2645,26 @@ fn validate_soft_prompt<'a>(
     }
 }
 
+fn collect_prefill_inputs<'a>(
+    cfg: GemmaLayerConfig,
+    discrete_tokens: &[u32],
+    soft_prompt: Option<(&'a [f32], usize)>,
+) -> Vec<TokenInput<'a>> {
+    let total = soft_prompt.map_or(0, |(_, n)| n) + discrete_tokens.len();
+    let mut inputs = Vec::with_capacity(total);
+    if let Some((embeds, n_soft)) = soft_prompt {
+        for s in 0..n_soft {
+            inputs.push(TokenInput::SoftEmbed(
+                &embeds[s * cfg.hidden_dim..(s + 1) * cfg.hidden_dim],
+            ));
+        }
+    }
+    for &tid in discrete_tokens {
+        inputs.push(TokenInput::TokenId(tid));
+    }
+    inputs
+}
+
 fn execute_gemma_prefill(
     cfg: GemmaLayerConfig,
     ctx: &mut ExecutionContext<'_>,
@@ -1957,14 +2677,13 @@ fn execute_gemma_prefill(
         (ctx.prompt_tokens().to_vec(), soft)
     };
 
-    let num_soft = soft_prompt.map_or(0, |(_, n)| n);
-    let total_tokens =
-        num_soft
-            .checked_add(discrete_tokens.len())
-            .ok_or(K3Error::ContextLengthExceeded {
-                requested_tokens: usize::MAX,
-                max_context_tokens: ctx.n_ctx(),
-            })?;
+    let total_tokens = soft_prompt
+        .map_or(0, |(_, n)| n)
+        .checked_add(discrete_tokens.len())
+        .ok_or(K3Error::ContextLengthExceeded {
+            requested_tokens: usize::MAX,
+            max_context_tokens: ctx.n_ctx(),
+        })?;
     if total_tokens == 0 {
         return Err(capability_err(
             cfg.architecture,
@@ -1987,40 +2706,57 @@ fn execute_gemma_prefill(
     }
     let _ = validate_kv_capacity(cfg, ctx.kv_cache().len(), end_pos)?;
 
+    let cache = get_or_build_model_cache(cfg, weights)?;
     let compute_logits = ctx.compute_logits();
-    let logits_len = ctx.logits().len();
     let mut final_logits = if compute_logits {
-        vec![0.0_f32; logits_len]
+        vec![0.0_f32; ctx.logits().len()]
     } else {
         Vec::new()
     };
 
-    for step_idx in 0..total_tokens {
-        let input = if let Some((embeds, n_soft)) = soft_prompt
-            && step_idx < n_soft
-        {
-            let start = step_idx * cfg.hidden_dim;
-            TokenInput::SoftEmbed(&embeds[start..start + cfg.hidden_dim])
+    if total_tokens == 1 {
+        let input = if let Some((embeds, _)) = soft_prompt {
+            TokenInput::SoftEmbed(&embeds[..cfg.hidden_dim])
         } else {
-            TokenInput::TokenId(discrete_tokens[step_idx - num_soft])
+            TokenInput::TokenId(discrete_tokens[0])
         };
-
-        let is_last = step_idx + 1 == total_tokens;
-        let step = StepPosition {
-            pos: start_pos + step_idx,
-            seq_len: end_pos,
-        };
-        if is_last {
-            execute_gemma_token(
+        let mut scratch = GemmaDecodeScratch::new(cfg);
+        let mut moe_scratch = MoEScratch::new(cfg.hidden_dim);
+        execute_gemma_token_cached(
+            cfg,
+            input,
+            StepPosition {
+                pos: start_pos,
+                seq_len: end_pos,
+            },
+            GemmaTokenRun {
+                cache: &cache,
+                scratch: &mut scratch,
+                moe_scratch: &mut moe_scratch,
+                kv_cache: ctx.kv_cache_mut(),
+                logits: compute_logits.then_some(&mut final_logits[..]),
+                weights,
+            },
+        )?;
+    } else {
+        let inputs = collect_prefill_inputs(cfg, &discrete_tokens, soft_prompt);
+        let mut batch_scratch = GemmaBatchScratch::new(cfg, total_tokens.min(PREFILL_CHUNK_TOKENS));
+        let mut offset = 0usize;
+        while offset < total_tokens {
+            let chunk_len = (total_tokens - offset).min(PREFILL_CHUNK_TOKENS);
+            let is_last = offset + chunk_len == total_tokens;
+            execute_gemma_prefill_chunk(
                 cfg,
-                input,
-                step,
+                &inputs[offset..offset + chunk_len],
+                start_pos + offset,
+                end_pos,
+                &cache,
+                &mut batch_scratch,
                 ctx.kv_cache_mut(),
-                Some(&mut final_logits),
+                (is_last && compute_logits).then_some(&mut final_logits[..]),
                 weights,
             )?;
-        } else {
-            execute_gemma_token(cfg, input, step, ctx.kv_cache_mut(), None, weights)?;
+            offset += chunk_len;
         }
     }
 
@@ -2055,20 +2791,32 @@ fn execute_gemma_decode(
     }
     let _ = validate_kv_capacity(cfg, ctx.kv_cache().len(), end_pos)?;
 
-    let mut step_logits = vec![0.0_f32; ctx.logits().len()];
-    let step = StepPosition {
-        pos,
-        seq_len: end_pos,
+    let cache = get_or_build_model_cache(cfg, weights)?;
+    let mut scratch = GemmaDecodeScratch::new(cfg);
+    let mut moe_scratch = MoEScratch::new(cfg.hidden_dim);
+    let compute_logits = ctx.compute_logits();
+    let mut step_logits = if compute_logits {
+        vec![0.0_f32; ctx.logits().len()]
+    } else {
+        Vec::new()
     };
-    execute_gemma_token(
+    execute_gemma_token_cached(
         cfg,
         TokenInput::TokenId(tok),
-        step,
-        ctx.kv_cache_mut(),
-        Some(&mut step_logits),
-        weights,
+        StepPosition {
+            pos,
+            seq_len: end_pos,
+        },
+        GemmaTokenRun {
+            cache: &cache,
+            scratch: &mut scratch,
+            moe_scratch: &mut moe_scratch,
+            kv_cache: ctx.kv_cache_mut(),
+            logits: compute_logits.then_some(&mut step_logits[..]),
+            weights,
+        },
     )?;
-    if ctx.compute_logits() && !step_logits.is_empty() {
+    if compute_logits && !step_logits.is_empty() {
         ctx.logits_mut().copy_from_slice(&step_logits);
     }
     ctx.advance_position(1)?;
@@ -2128,7 +2876,15 @@ fn validate_gemma_layer_weights(
         let _ = load_dense_ffn_views(cfg, layer, weights)?;
     }
     if let Some(ple_dim) = cfg.ple_dim {
-        let _ = load_ple_layer_weights(cfg, layer, ple_dim, weights)?;
+        let _ = load_ple_layer_views(cfg, layer, ple_dim, weights)?;
+        let _ = require_layer_1d_f32(
+            weights,
+            cfg.architecture,
+            layer,
+            "per_layer_post_norm.weight",
+            &["post_per_layer_input_norm.weight"],
+            cfg.hidden_dim,
+        )?;
     }
     Ok(())
 }
