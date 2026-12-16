@@ -3,12 +3,10 @@
 
 use jero_core::{K3Error, ModelWeights, QuantType, TensorView};
 use jero_kernels_rvv::{
-    BaselineKernel, Q8_0_BLOCK_ELEMENTS, Q8_K_BLOCK_ELEMENTS, QuantizedInputQ8_0,
-    QuantizedInputQ8K, VectorKernel, dequantize_token_row, matmul_quant_parallel,
-    matvec_prequant_i2_s, matvec_prequant_q4_0, matvec_prequant_q4_k, matvec_prequant_q5_0,
-    matvec_prequant_q5_k, matvec_prequant_q6_k, matvec_prequant_q8_0, vec_dot_bf16, vec_dot_f16,
-    vec_dot_i2_s, vec_dot_iq4_nl, vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1,
-    vec_dot_q5_0, vec_dot_q5_1, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
+    BaselineKernel, PreQuantizedInput, VectorKernel, dequantize_token_row,
+    matmul_prequant_q8_parallel, vec_dot_bf16, vec_dot_f16, vec_dot_i2_s, vec_dot_iq4_nl,
+    vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1, vec_dot_q5_0, vec_dot_q5_1,
+    vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
 };
 
 pub(crate) const TOKEN_EMBD_ALIASES: &[&str] = &[
@@ -37,8 +35,29 @@ pub(crate) const PLE_EMBD_ALIASES: &[&str] = &[
     "per_layer_token_embd.weight",
     "model.per_layer_embed_tokens.weight",
     "model.embed_tokens_per_layer.weight",
+    "model.language_model.embed_tokens_per_layer.weight",
+    "language_model.model.embed_tokens_per_layer.weight",
     "per_layer_embed_tokens.weight",
+    "embed_tokens_per_layer.weight",
 ];
+
+pub(crate) const PLE_MODEL_PROJ_ALIASES: &[&str] = &[
+    "per_layer_model_proj.weight",
+    "model.per_layer_model_projection.weight",
+    "model.language_model.per_layer_model_projection.weight",
+    "language_model.model.per_layer_model_projection.weight",
+    "per_layer_model_projection.weight",
+];
+
+pub(crate) const PLE_PROJ_NORM_ALIASES: &[&str] = &[
+    "per_layer_proj_norm.weight",
+    "model.per_layer_projection_norm.weight",
+    "model.language_model.per_layer_projection_norm.weight",
+    "language_model.model.per_layer_projection_norm.weight",
+    "per_layer_projection_norm.weight",
+];
+
+pub(crate) const ROPE_FREQS_ALIASES: &[&str] = &["rope_freqs.weight", "model.rope_freqs.weight"];
 
 const HF_LAYER_PREFIXES: &[&str] = &[
     "model.layers.",
@@ -91,6 +110,14 @@ pub(crate) const fn is_supported_gemma_quant(quant: QuantType) -> bool {
             | QuantType::Q5_K
             | QuantType::Q6_K
             | QuantType::IQ4_NL
+            | QuantType::IQ2_XXS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ1_S
+            | QuantType::IQ1_M
+            | QuantType::IQ3_XXS
+            | QuantType::IQ3_S
+            | QuantType::IQ4_XS
     )
 }
 
@@ -114,6 +141,17 @@ fn matvec_any_slice(
         QuantType::Q5_K => vec_dot_q5_k(out, weights, input),
         QuantType::Q6_K => vec_dot_q6_k(out, weights, input),
         QuantType::IQ4_NL => vec_dot_iq4_nl(out, weights, input),
+        QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => {
+            let mut prequant = PreQuantizedInput::new();
+            matmul_prequant_q8_parallel(out, weights, input, &mut prequant, 1)
+        }
         QuantType::I2_S => vec_dot_i2_s(out, weights, input),
         other => Err(K3Error::CapabilityMismatch {
             architecture: "gemma".to_owned(),
@@ -324,97 +362,11 @@ fn matvec_f32(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> Resul
     Ok(())
 }
 
-const fn needs_q8k_prequant(quant: QuantType) -> bool {
-    matches!(quant, QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K)
-}
-
-const fn needs_q8_0_prequant(quant: QuantType) -> bool {
-    matches!(
-        quant,
-        QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0 | QuantType::I2_S
-    )
-}
-
-pub(crate) fn prepare_prequant_for_views(
-    input: &[f32],
-    views: &[&TensorView<'_>],
-    q8k: &mut QuantizedInputQ8K,
-    q8_0: &mut QuantizedInputQ8_0,
-) -> Result<(bool, bool), K3Error> {
-    let want_q8k = input.len() % Q8_K_BLOCK_ELEMENTS == 0
-        && views.iter().any(|v| needs_q8k_prequant(v.quant()));
-    if want_q8k {
-        q8k.quantize_into(input)?;
-    }
-    let want_q8_0 = input.len() % Q8_0_BLOCK_ELEMENTS == 0
-        && views.iter().any(|v| needs_q8_0_prequant(v.quant()));
-    if want_q8_0 {
-        q8_0.quantize_into(input)?;
-    }
-    Ok((want_q8k, want_q8_0))
-}
-
-pub(crate) fn matvec_prequant_any(
-    out: &mut [f32],
-    weights: &TensorView<'_>,
-    input: &[f32],
-    q8k: Option<&QuantizedInputQ8K>,
-    q8_0: Option<&QuantizedInputQ8_0>,
-) -> Result<(), K3Error> {
-    if out.is_empty() || input.is_empty() {
-        return Err(tensor_bounds_err(
-            weights,
-            "matvec output and input slices cannot be empty",
-        ));
-    }
-    validate_matvec_shape(weights, out.len(), input.len())?;
-
-    match weights.quant() {
-        QuantType::Q4_K_M if q8k.is_some() => {
-            if let Some(buf) = q8k {
-                return matvec_prequant_q4_k(out, weights, buf);
-            }
-        }
-        QuantType::Q5_K if q8k.is_some() => {
-            if let Some(buf) = q8k {
-                return matvec_prequant_q5_k(out, weights, buf);
-            }
-        }
-        QuantType::Q6_K if q8k.is_some() => {
-            if let Some(buf) = q8k {
-                return matvec_prequant_q6_k(out, weights, buf);
-            }
-        }
-        QuantType::Q8_0 if q8_0.is_some() => {
-            if let Some(buf) = q8_0 {
-                return matvec_prequant_q8_0(out, weights, buf);
-            }
-        }
-        QuantType::Q4_0 if q8_0.is_some() => {
-            if let Some(buf) = q8_0 {
-                return matvec_prequant_q4_0(out, weights, buf);
-            }
-        }
-        QuantType::Q5_0 if q8_0.is_some() => {
-            if let Some(buf) = q8_0 {
-                return matvec_prequant_q5_0(out, weights, buf);
-            }
-        }
-        QuantType::I2_S if q8_0.is_some() => {
-            if let Some(buf) = q8_0 {
-                return matvec_prequant_i2_s(out, weights, buf);
-            }
-        }
-        _ => {}
-    }
-
-    matvec_any(out, weights, input)
-}
-
-pub(crate) fn matmul_any(
+pub(crate) fn matmul_prequant_any(
     out: &mut [f32],
     weights: &TensorView<'_>,
     inputs: &[f32],
+    prequant: &mut PreQuantizedInput,
     m: usize,
 ) -> Result<(), K3Error> {
     if m == 0 || out.is_empty() || inputs.is_empty() {
@@ -433,13 +385,20 @@ pub(crate) fn matmul_any(
             ),
         ));
     }
+    if !is_supported_gemma_quant(weights.quant()) {
+        return Err(K3Error::unsupported_tensor_quant(
+            "gemma",
+            weights.name(),
+            weights.quant(),
+        ));
+    }
     let out_dim = out.len() / m;
     let in_dim = inputs.len() / m;
     validate_matvec_shape(weights, out_dim, in_dim)?;
-    if m == 1 {
-        return matvec_any(out, weights, inputs);
+    if m == 1 && weights.quant() == QuantType::F32 {
+        return matvec_f32(out, weights, inputs);
     }
-    matmul_quant_parallel(out, weights, inputs, m)
+    matmul_prequant_q8_parallel(out, weights, inputs, prequant, m)
 }
 
 pub(crate) fn lookup_tensor_aliases<'w>(
@@ -562,7 +521,9 @@ pub(crate) fn decode_1d_f32_strict(
             "1D weight tensor expected_len must be > 0",
         ));
     }
-    if view.shape() != [expected_len] || view.num_elements() != expected_len {
+    let shape_ok = view.shape() == [expected_len]
+        || (expected_len == 1 && view.shape().is_empty() && view.num_elements() == 1);
+    if !shape_ok || view.num_elements() != expected_len {
         return Err(tensor_bounds_err(
             view,
             format!(
