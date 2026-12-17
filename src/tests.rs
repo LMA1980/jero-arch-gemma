@@ -2294,3 +2294,90 @@ fn test_gemma4_26b_a4b_dual_branch_moe_and_batched_parity() {
         );
     }
 }
+
+#[test]
+fn test_gemma4_short_gguf_ple_and_layer_output_scale_aliases() {
+    let mut recipe = Gemma4Recipe::new_edge_ple(8);
+    recipe.num_layers = 4;
+    recipe.hidden_dim = 16;
+    recipe.ffn_dim = 12;
+    recipe.n_heads_q = 2;
+    recipe.n_heads_kv = 1;
+    recipe.head_dim = 8;
+    recipe.head_dim_swa = Some(4);
+    recipe.sliding_window_pattern = vec![true, false, true, false];
+    recipe.shared_kv_layers = 2;
+    recipe.use_double_wide_mlp = true;
+    recipe.sliding_window = 3;
+    recipe.vocab_size = 16;
+    recipe.final_logit_softcap = Some(15.0);
+
+    let mut weights = MapWeights::new();
+    weights.insert_f32(
+        "token_embd.weight",
+        &[16, 16],
+        &deterministic_pattern(256, 1, 0.05),
+    );
+    weights.insert_f32(
+        "output_norm.weight",
+        &[16],
+        &deterministic_pattern(16, 2, 0.05),
+    );
+    weights.insert_f32(
+        "output.weight",
+        &[16, 16],
+        &deterministic_pattern(256, 3, 0.05),
+    );
+    weights.insert_f32(
+        "per_layer_token_embd.weight",
+        &[8 * 4, 16],
+        &deterministic_pattern(8 * 4 * 16, 4, 0.04),
+    );
+    weights.insert_f32(
+        "per_layer_model_proj.weight",
+        &[16, 8 * 4],
+        &deterministic_pattern(16 * 8 * 4, 5, 0.04),
+    );
+    weights.insert_f32(
+        "per_layer_proj_norm.weight",
+        &[8],
+        &deterministic_pattern(8, 6, 0.05),
+    );
+    weights.insert_f32("rope_freqs.weight", &[4], &[1.0, 1.0, 1e30, 1e30]);
+    for l in 0..4 {
+        populate_gemma4_e4b_layer(
+            &mut weights,
+            l,
+            recipe.has_kv(l),
+            recipe.layer_head_dim(l),
+            recipe.layer_ffn_dim(l),
+            8,
+        );
+        // Replace `per_layer_*` and `out_scale` with short GGUF aliases used by real Gemma 4 GGUFs.
+        for (old_suffix, new_suffix) in [
+            ("per_layer_inp_gate.weight", "inp_gate.weight"),
+            ("per_layer_proj.weight", "proj.weight"),
+            ("per_layer_post_norm.weight", "post_norm.weight"),
+            ("out_scale.weight", "layer_output_scale.weight"),
+        ] {
+            let old_key = format!("blk.{l}.{old_suffix}");
+            let new_key = format!("blk.{l}.{new_suffix}");
+            if let Some(entry) = weights.tensors.remove(&old_key) {
+                weights.tensors.insert(new_key, entry);
+            }
+        }
+    }
+
+    let kv_len = 4 * 2 * 16 * 8;
+    let mut logits = vec![0.0_f32; 16];
+    let mut kv = vec![0.0_f32; kv_len];
+    let mut ctx = ExecutionContext::new(&[1, 2, 3], 16, &mut logits, &mut kv).unwrap();
+    recipe
+        .prefill_step(&mut ctx, &weights)
+        .expect("gemma4 prefill with short PLE aliases");
+    ctx.prepare_decode(4).unwrap();
+    recipe
+        .decode_step(&mut ctx, &weights)
+        .expect("gemma4 decode with short PLE aliases");
+    assert!(logits.iter().all(|v| v.is_finite()));
+}

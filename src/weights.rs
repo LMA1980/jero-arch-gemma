@@ -1,6 +1,9 @@
 //! Strict zero-copy tensor lookup, geometry validation, and quantized matrix-vector
 //! dispatch across `GGUF` and `SafeTensors` naming conventions (ADR-045).
 
+#[cfg(not(miri))]
+use std::cell::RefCell;
+
 use jero_core::{K3Error, ModelWeights, QuantType, TensorView};
 use jero_kernels_rvv::{
     BaselineKernel, PreQuantizedInput, VectorKernel, dequantize_token_row,
@@ -205,9 +208,15 @@ fn validate_matvec_shape(
     Ok(())
 }
 
+#[cfg(not(miri))]
+thread_local! {
+    static MATVEC_PREQUANT_TLS: RefCell<PreQuantizedInput> =
+        RefCell::new(PreQuantizedInput::new());
+}
+
 /// Dispatches matrix-vector multiplication across all quantization formats supported by Gemma,
-/// fanning out independent output row slices across active `rayon` worker threads when
-/// `rayon::current_num_threads() > 1`.
+/// routing 2D quantized tensors through a thread-local `PreQuantizedInput` + `matmul_prequant_q8_parallel`
+/// and fanning out independent output rows on `rayon` worker threads when active.
 ///
 /// Supports both GGUF `[in_dim, out_dim]` and `SafeTensors` row-major `[out_dim, in_dim]` layouts.
 ///
@@ -226,12 +235,24 @@ pub fn matvec_any(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> R
     validate_matvec_shape(weights, out.len(), input.len())?;
 
     #[cfg(not(miri))]
-    if out.len() >= 64
-        && weights.shape().len() == 2
+    if weights.shape().len() == 2
+        && weights.quant() != QuantType::F32
         && weights.quant() != QuantType::I2_S
-        && !(cfg!(feature = "with-kernels")
-            && matches!(weights.quant(), QuantType::F16 | QuantType::BF16))
+        && is_supported_gemma_quant(weights.quant())
     {
+        return MATVEC_PREQUANT_TLS.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                guard.begin_batch(1, input.len());
+                matmul_prequant_q8_parallel(out, weights, input, &mut guard, 1)
+            } else {
+                let mut scratch = PreQuantizedInput::new();
+                matmul_prequant_q8_parallel(out, weights, input, &mut scratch, 1)
+            }
+        });
+    }
+
+    #[cfg(not(miri))]
+    if out.len() >= 64 && weights.shape().len() == 2 && weights.quant() == QuantType::F32 {
         let cols = input.len();
         let rows = out.len();
         let shape = weights.shape();
@@ -426,7 +447,17 @@ pub(crate) fn try_lookup_tensor_aliases<'w>(
     Ok(None)
 }
 
-fn find_present_layer_name(
+pub(crate) fn find_present_alias_name(
+    weights: &dyn ModelWeights,
+    aliases: &[&'static str],
+) -> Option<&'static str> {
+    aliases
+        .iter()
+        .copied()
+        .find(|&name| weights.contains_tensor(name))
+}
+
+pub(crate) fn find_present_layer_name(
     weights: &dyn ModelWeights,
     layer: usize,
     gguf_suffix: &str,
@@ -435,6 +466,12 @@ fn find_present_layer_name(
     let gguf_name = format!("blk.{layer}.{gguf_suffix}");
     if weights.contains_tensor(&gguf_name) {
         return Some(gguf_name);
+    }
+    for alias_suffix in hf_suffixes {
+        let alias_name = format!("blk.{layer}.{alias_suffix}");
+        if weights.contains_tensor(&alias_name) {
+            return Some(alias_name);
+        }
     }
     for prefix in HF_LAYER_PREFIXES {
         for hf_suffix in hf_suffixes {
@@ -700,10 +737,14 @@ pub(crate) fn embed_token_hidden_into(
     arch: &str,
     token_id: u32,
     hidden: &mut [f32],
+    cached_embd_name: Option<&str>,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let hidden_dim = hidden.len();
-    let embd = lookup_tensor_aliases(weights, TOKEN_EMBD_ALIASES)?;
+    let embd = match cached_embd_name {
+        Some(name) => weights.tensor(name)?,
+        None => lookup_tensor_aliases(weights, TOKEN_EMBD_ALIASES)?,
+    };
     if !is_supported_gemma_quant(embd.quant()) {
         return Err(K3Error::unsupported_tensor_quant(
             arch,
@@ -775,6 +816,6 @@ pub(crate) fn embed_token_hidden(
     weights: &dyn ModelWeights,
 ) -> Result<Vec<f32>, K3Error> {
     let mut hidden = vec![0.0_f32; hidden_dim];
-    embed_token_hidden_into(arch, token_id, &mut hidden, weights)?;
+    embed_token_hidden_into(arch, token_id, &mut hidden, None, weights)?;
     Ok(hidden)
 }

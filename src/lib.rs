@@ -25,19 +25,24 @@ mod weights;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
+
 use jero_core::{
     ArchRecipe, ExecutionContext, GgufFile, K3Error, ModelMetadata, ModelWeights, QuantType,
     SafeTensorsFile, TensorDescriptor, TensorView,
 };
 use jero_kernels_rvv::{
-    AttentionMaskConfig, BaselineKernel, PreQuantizedInput, RopeScalingConfig, VectorKernel,
-    dequantize_token_row, geglu_f32, gqa_causal_attention_prefill_f32, logit_softcap_tanh_inplace,
-    rmsnorm_unit_offset,
+    AttentionMaskConfig, BaselineKernel, PreQuantizedInput, RopeScalingConfig, RopeType,
+    VectorKernel, apply_rope_with_inv_freq_and_layout, dequantize_token_row, geglu_f32,
+    gqa_causal_attention_prefill_f32, logit_softcap_tanh_inplace, rmsnorm_unit_offset,
 };
 
-use cache::{GemmaDecodeScratch, GemmaModelCache, get_or_build_model_cache};
+use cache::{
+    CachedExpertNames, CachedLayerTensors, GemmaDecodeScratch, GemmaModelCache,
+    get_or_build_model_cache,
+};
 use gemma4::{
-    apply_gemma_layer_rope, apply_scale_free_rmsnorm_heads_inplace, apply_scale_free_rmsnorm_vec,
+    apply_scale_free_rmsnorm_heads_inplace, apply_scale_free_rmsnorm_vec,
     compute_projected_ple_inputs, hydrate_gemma4_from_gguf, hydrate_gemma4_from_safetensors,
     infer_gemma4_tensor_geometry,
 };
@@ -442,6 +447,59 @@ impl MoEScratch {
             act_prequant: PreQuantizedInput::new(),
         }
     }
+
+    fn ensure_capacity(&mut self, hidden_dim: usize) {
+        if self.expert_out.len() != hidden_dim {
+            self.expert_out.resize(hidden_dim, 0.0_f32);
+        }
+        self.router_prequant.begin_batch(0, 0);
+        self.input_prequant.begin_batch(0, 0);
+        self.act_prequant.begin_batch(0, 0);
+    }
+}
+
+struct GemmaTlsDecode {
+    decode: GemmaDecodeScratch,
+    moe: MoEScratch,
+}
+
+thread_local! {
+    static GEMMA_TLS_DECODE: RefCell<Option<GemmaTlsDecode>> = const { RefCell::new(None) };
+}
+
+fn with_tls_decode_scratch<R>(
+    cfg: &GemmaLayerConfig<'_>,
+    f: impl FnOnce(&mut GemmaDecodeScratch, &mut MoEScratch) -> R,
+) -> R {
+    GEMMA_TLS_DECODE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let state = guard.get_or_insert_with(|| GemmaTlsDecode {
+                decode: GemmaDecodeScratch::new(cfg),
+                moe: MoEScratch::new(cfg.hidden_dim),
+            });
+            state.decode.ensure_capacity(cfg);
+            state.moe.ensure_capacity(cfg.hidden_dim);
+            f(&mut state.decode, &mut state.moe)
+        } else {
+            let mut decode = GemmaDecodeScratch::new(cfg);
+            let mut moe = MoEScratch::new(cfg.hidden_dim);
+            f(&mut decode, &mut moe)
+        }
+    })
+}
+
+fn with_tls_moe_scratch<R>(hidden_dim: usize, f: impl FnOnce(&mut MoEScratch) -> R) -> R {
+    GEMMA_TLS_DECODE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(state) = guard.as_mut()
+        {
+            state.moe.ensure_capacity(hidden_dim);
+            f(&mut state.moe)
+        } else {
+            let mut moe = MoEScratch::new(hidden_dim);
+            f(&mut moe)
+        }
+    })
 }
 
 fn validate_moe_dispatch_inputs(
@@ -1232,7 +1290,7 @@ impl Gemma4Recipe {
         if let Some(ple_gate) = find_desc_layer0(
             metadata.tensors(),
             "per_layer_inp_gate.weight",
-            &["per_layer_input_gate.weight"],
+            &["inp_gate.weight", "per_layer_input_gate.weight"],
         ) && let Some(ple_dim) = infer_other_2d_dim(ple_gate, recipe.hidden_dim)
         {
             recipe.ple_dim = Some(ple_dim);
@@ -1673,6 +1731,12 @@ fn find_desc_layer0<'a>(
     if let Some(desc) = tensors.iter().find(|t| t.name() == gguf_name) {
         return Some(desc);
     }
+    for alias_suffix in hf_suffixes {
+        let alias_name = format!("blk.0.{alias_suffix}");
+        if let Some(desc) = tensors.iter().find(|t| t.name() == alias_name) {
+            return Some(desc);
+        }
+    }
     for prefix in [
         "model.layers.0.",
         "language_model.model.layers.0.",
@@ -2095,12 +2159,6 @@ enum TokenInput<'a> {
     SoftEmbed(&'a [f32]),
 }
 
-#[derive(Clone, Copy)]
-struct StepPosition {
-    pos: usize,
-    seq_len: usize,
-}
-
 const PREFILL_CHUNK_TOKENS: usize = 64;
 
 fn validate_kv_capacity(
@@ -2506,15 +2564,98 @@ fn project_attention_qkv(
     Ok(())
 }
 
+fn apply_cached_layer_rope(
+    head_dim: usize,
+    layer_norms: &cache::CachedLayerNorms,
+    buf: &mut [f32],
+    n_heads: usize,
+    start_pos: usize,
+) -> Result<(), K3Error> {
+    let stride = n_heads * head_dim;
+    for (offset, tok) in buf.chunks_exact_mut(stride).enumerate() {
+        apply_rope_with_inv_freq_and_layout(
+            tok,
+            head_dim,
+            layer_norms.rope_rotary_dim,
+            RopeType::NeoX,
+            start_pos + offset,
+            &layer_norms.rope_inv_freq,
+        )?;
+    }
+    Ok(())
+}
+
+fn load_cached_attention_views<'a>(
+    cfg: &GemmaLayerConfig<'_>,
+    layer: usize,
+    cached: &CachedLayerTensors,
+    weights: &'a dyn ModelWeights,
+) -> Result<AttentionViews<'a>, K3Error> {
+    let head_dim = cfg.layer_head_dim(layer);
+    let q_dim = cfg.layer_n_heads_q(layer) * head_dim;
+    let kv_dim = cfg.layer_n_heads_kv(layer) * head_dim;
+    let o = validate_2d_matvec_view(
+        weights.tensor(&cached.attn_o)?,
+        cfg.architecture,
+        q_dim,
+        cfg.hidden_dim,
+    )?;
+    if cached.attn_is_fused {
+        let qkv = validate_2d_matvec_view(
+            weights.tensor(&cached.attn_q_or_fused)?,
+            cfg.architecture,
+            cfg.hidden_dim,
+            q_dim + 2 * kv_dim,
+        )?;
+        return Ok(AttentionViews {
+            q_or_fused: qkv,
+            k: None,
+            v: None,
+            o,
+            is_fused: true,
+        });
+    }
+    let q = validate_2d_matvec_view(
+        weights.tensor(&cached.attn_q_or_fused)?,
+        cfg.architecture,
+        cfg.hidden_dim,
+        q_dim,
+    )?;
+    let k = match cached.attn_k.as_deref() {
+        Some(name) => Some(validate_2d_matvec_view(
+            weights.tensor(name)?,
+            cfg.architecture,
+            cfg.hidden_dim,
+            kv_dim,
+        )?),
+        None => None,
+    };
+    let v = match cached.attn_v.as_deref() {
+        Some(name) => Some(validate_2d_matvec_view(
+            weights.tensor(name)?,
+            cfg.architecture,
+            cfg.hidden_dim,
+            kv_dim,
+        )?),
+        None => None,
+    };
+    Ok(AttentionViews {
+        q_or_fused: q,
+        k,
+        v,
+        o,
+        is_fused: false,
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "applies QK-norm, scale-free V RMSNorm, and layer RoPE across Q/K/V buffers"
+    reason = "applies QK-norm, scale-free V RMSNorm, and cached RoPE across Q/K/V buffers"
 )]
 fn normalize_and_rope_qkv(
     cfg: &GemmaLayerConfig<'_>,
     layer: usize,
     start_pos: usize,
-    total_seq_len: usize,
     layer_norms: &cache::CachedLayerNorms,
     q_slice: &mut [f32],
     k_slice: &mut [f32],
@@ -2524,7 +2665,6 @@ fn normalize_and_rope_qkv(
     let head_dim = cfg.layer_head_dim(layer);
     let n_heads_q = cfg.layer_n_heads_q(layer);
     let n_heads_kv = cfg.layer_n_heads_kv(layer);
-    let rope_freqs = layer_norms.rope_freqs.as_deref();
 
     if cfg.has_kv(layer) {
         apply_cached_qk_norm(
@@ -2538,24 +2678,8 @@ fn normalize_and_rope_qkv(
         if cfg.is_gemma4 {
             apply_scale_free_rmsnorm_heads_inplace(v_slice, head_dim, cfg.rms_eps)?;
         }
-        apply_gemma_layer_rope(
-            cfg,
-            layer,
-            rope_freqs,
-            q_slice,
-            n_heads_q,
-            start_pos,
-            total_seq_len,
-        )?;
-        apply_gemma_layer_rope(
-            cfg,
-            layer,
-            rope_freqs,
-            k_slice,
-            n_heads_kv,
-            start_pos,
-            total_seq_len,
-        )
+        apply_cached_layer_rope(head_dim, layer_norms, q_slice, n_heads_q, start_pos)?;
+        apply_cached_layer_rope(head_dim, layer_norms, k_slice, n_heads_kv, start_pos)
     } else {
         apply_cached_qk_norm(
             head_dim,
@@ -2565,15 +2689,7 @@ fn normalize_and_rope_qkv(
             None,
             head_norm_tmp,
         )?;
-        apply_gemma_layer_rope(
-            cfg,
-            layer,
-            rope_freqs,
-            q_slice,
-            n_heads_q,
-            start_pos,
-            total_seq_len,
-        )
+        apply_cached_layer_rope(head_dim, layer_norms, q_slice, n_heads_q, start_pos)
     }
 }
 
@@ -2586,7 +2702,6 @@ fn execute_attention_sublayer_batch(
     layer: usize,
     m: usize,
     start_pos: usize,
-    total_seq_len: usize,
     layer_norms: &cache::CachedLayerNorms,
     hidden: &mut [f32],
     norm: &mut [f32],
@@ -2612,7 +2727,7 @@ fn execute_attention_sublayer_batch(
     let attn_slice = &mut attn_out[..m * q_dim];
 
     norm_batch_rows(norm, hidden, &layer_norms.attn, hidden_dim, cfg.rms_eps)?;
-    let views = load_attention_views(cfg, layer, weights)?;
+    let views = load_cached_attention_views(cfg, layer, &layer_norms.tensors, weights)?;
     prequant.begin_batch(m, hidden_dim);
     project_attention_qkv(
         &views, norm, m, q_dim, kv_dim, q_slice, k_slice, v_slice, prequant,
@@ -2621,7 +2736,6 @@ fn execute_attention_sublayer_batch(
         cfg,
         layer,
         start_pos,
-        total_seq_len,
         layer_norms,
         q_slice,
         k_slice,
@@ -2851,7 +2965,7 @@ fn load_ple_layer_views<'a>(
             cfg.architecture,
             layer,
             "per_layer_inp_gate.weight",
-            &["per_layer_input_gate.weight"],
+            &["inp_gate.weight", "per_layer_input_gate.weight"],
             cfg.hidden_dim,
             ple_dim,
         )?,
@@ -2860,11 +2974,137 @@ fn load_ple_layer_views<'a>(
             cfg.architecture,
             layer,
             "per_layer_proj.weight",
-            &["per_layer_projection.weight"],
+            &["proj.weight", "per_layer_projection.weight"],
             ple_dim,
             cfg.hidden_dim,
         )?,
     })
+}
+
+fn load_cached_sparse_moe_experts<'a>(
+    cfg: &GemmaLayerConfig<'_>,
+    cached: &CachedLayerTensors,
+    n_exp: usize,
+    weights: &'a dyn ModelWeights,
+) -> Result<Vec<ExpertWeights<'a>>, K3Error> {
+    let Some(kind) = cached.experts.as_ref() else {
+        return Err(capability_err(
+            cfg.architecture,
+            "missing cached MoE expert tensor names",
+        ));
+    };
+    match kind {
+        CachedExpertNames::PerExpert(per_exp) => {
+            let mut experts = Vec::with_capacity(n_exp);
+            for [g_name, u_name, d_name] in per_exp {
+                experts.push(ExpertWeights {
+                    gate: weights.tensor(g_name)?,
+                    up: weights.tensor(u_name)?,
+                    down: weights.tensor(d_name)?,
+                });
+            }
+            Ok(experts)
+        }
+        CachedExpertNames::FusedGateUp { gate_up, down } => {
+            let stacked_gate_up = weights.tensor(gate_up)?;
+            let stacked_down = weights.tensor(down)?;
+            slice_fused_gate_up_experts(cfg, &stacked_gate_up, &stacked_down, n_exp)
+        }
+        CachedExpertNames::StackedSplit { gate, up, down } => {
+            let stacked_gate = weights.tensor(gate)?;
+            let stacked_up = weights.tensor(up)?;
+            let stacked_down = weights.tensor(down)?;
+            let mut experts = Vec::with_capacity(n_exp);
+            for e in 0..n_exp {
+                let g = stacked_gate.slice_expert(e, n_exp)?;
+                let u = stacked_up.slice_expert(e, n_exp)?;
+                let d = stacked_down.slice_expert(e, n_exp)?;
+                if !is_supported_gemma_quant(g.quant()) {
+                    return Err(K3Error::unsupported_tensor_quant(
+                        cfg.architecture,
+                        g.name(),
+                        g.quant(),
+                    ));
+                }
+                experts.push(ExpertWeights {
+                    gate: g,
+                    up: u,
+                    down: d,
+                });
+            }
+            Ok(experts)
+        }
+    }
+}
+
+fn load_cached_dense_ffn_views<'a>(
+    cfg: &GemmaLayerConfig<'_>,
+    layer: usize,
+    cached: &CachedLayerTensors,
+    weights: &'a dyn ModelWeights,
+) -> Result<DenseFfnViews<'a>, K3Error> {
+    let (Some(g_name), Some(u_name), Some(d_name)) = (
+        cached.ffn_gate.as_deref(),
+        cached.ffn_up.as_deref(),
+        cached.ffn_down.as_deref(),
+    ) else {
+        return load_dense_ffn_views(cfg, layer, weights);
+    };
+    let ffn_dim = cfg.layer_ffn_dim(layer);
+    Ok(DenseFfnViews {
+        gate: validate_2d_matvec_view(
+            weights.tensor(g_name)?,
+            cfg.architecture,
+            cfg.hidden_dim,
+            ffn_dim,
+        )?,
+        up: validate_2d_matvec_view(
+            weights.tensor(u_name)?,
+            cfg.architecture,
+            cfg.hidden_dim,
+            ffn_dim,
+        )?,
+        down: validate_2d_matvec_view(
+            weights.tensor(d_name)?,
+            cfg.architecture,
+            ffn_dim,
+            cfg.hidden_dim,
+        )?,
+    })
+}
+
+fn load_cached_ple_views<'a>(
+    cfg: &GemmaLayerConfig<'_>,
+    layer: usize,
+    ple_dim: usize,
+    ple_embd_name: Option<&str>,
+    cached: &CachedLayerTensors,
+    weights: &'a dyn ModelWeights,
+) -> Result<PleLayerViews<'a>, K3Error> {
+    if let (Some(g_name), Some(p_name)) =
+        (cached.ple_inp_gate.as_deref(), cached.ple_proj.as_deref())
+    {
+        let embd = match ple_embd_name {
+            Some(name) => weights.tensor(name)?,
+            None => lookup_tensor_aliases(weights, PLE_EMBD_ALIASES)?,
+        };
+        return Ok(PleLayerViews {
+            embd,
+            inp_gate: validate_2d_matvec_view(
+                weights.tensor(g_name)?,
+                cfg.architecture,
+                cfg.hidden_dim,
+                ple_dim,
+            )?,
+            proj: validate_2d_matvec_view(
+                weights.tensor(p_name)?,
+                cfg.architecture,
+                ple_dim,
+                cfg.hidden_dim,
+            )?,
+        });
+    }
+    load_ple_layer_views(cfg, layer, ple_dim, weights)
 }
 
 #[expect(
@@ -2877,6 +3117,8 @@ fn run_ple_sublayer_batch(
     ple_dim: usize,
     inputs: &[TokenInput<'_>],
     projected_layer_ple: Option<&[f32]>,
+    ple_embd_name: Option<&str>,
+    cached: &CachedLayerTensors,
     hidden: &mut [f32],
     proj_out: &mut [f32],
     norm_tmp: &mut [f32],
@@ -2888,7 +3130,7 @@ fn run_ple_sublayer_batch(
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let m = inputs.len();
-    let views = load_ple_layer_views(cfg, layer, ple_dim, weights)?;
+    let views = load_cached_ple_views(cfg, layer, ple_dim, ple_embd_name, cached, weights)?;
 
     if let Some(ple_in) = projected_layer_ple {
         prequant.begin_batch(m, cfg.hidden_dim);
@@ -2944,6 +3186,7 @@ fn run_dense_ffn_batch(
     cfg: &GemmaLayerConfig<'_>,
     layer: usize,
     m: usize,
+    cached: &CachedLayerTensors,
     norm_hidden: &[f32],
     gate_buf: &mut [f32],
     up_buf: &mut [f32],
@@ -2953,7 +3196,7 @@ fn run_dense_ffn_batch(
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let ffn_dim = cfg.layer_ffn_dim(layer);
-    let views = load_dense_ffn_views(cfg, layer, weights)?;
+    let views = load_cached_dense_ffn_views(cfg, layer, cached, weights)?;
     let g_slice = &mut gate_buf[..m * ffn_dim];
     let u_slice = &mut up_buf[..m * ffn_dim];
     let a_slice = &mut geglu_buf[..m * ffn_dim];
@@ -2967,23 +3210,18 @@ fn run_dense_ffn_batch(
 
 fn apply_optional_shared_expert_gate(
     cfg: &GemmaLayerConfig<'_>,
-    layer: usize,
     m: usize,
+    shexp_gate_name: Option<&str>,
     attn_out: &[f32],
     mlp_out: &mut [f32],
     prequant: &mut PreQuantizedInput,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
-    let Some(shexp_gate) = try_lookup_layer_tensor(
-        weights,
-        layer,
-        "ffn_gate_inp_shexp.weight",
-        &["mlp.shared_expert_gate.weight"],
-    )?
-    else {
+    let Some(name) = shexp_gate_name else {
         return Ok(());
     };
-    let shexp_gate = validate_2d_matvec_view(shexp_gate, cfg.architecture, cfg.hidden_dim, 1)?;
+    let shexp_gate =
+        validate_2d_matvec_view(weights.tensor(name)?, cfg.architecture, cfg.hidden_dim, 1)?;
     let mut gate_logits = vec![0.0_f32; m];
     prequant.begin_batch(m, cfg.hidden_dim);
     matmul_prequant_any(&mut gate_logits, &shexp_gate, attn_out, prequant, m)?;
@@ -3053,24 +3291,17 @@ fn run_moe_ffn_batch(
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let hidden_dim = cfg.hidden_dim;
-    let router_view = lookup_layer_tensor(
-        weights,
-        layer,
-        "ffn_gate_inp.weight",
-        &["mlp.gate.weight", "mlp.router.weight", "router.weight"],
+    let router_name = layer_norms.tensors.router.as_deref().ok_or_else(|| {
+        missing_tensor_err("ffn_gate_inp.weight", "missing cached MoE router tensor")
+    })?;
+    let router_view = validate_2d_matvec_view(
+        weights.tensor(router_name)?,
+        cfg.architecture,
+        hidden_dim,
+        n_exp,
     )?;
-    let router_view = validate_2d_matvec_view(router_view, cfg.architecture, hidden_dim, n_exp)?;
-    let experts = load_layer_sparse_moe_experts(cfg, layer, n_exp, weights)?;
-    let has_shared_mlp =
-        try_lookup_layer_tensor(weights, layer, "ffn_gate.weight", &["mlp.gate_proj.weight"])?
-            .is_some()
-            || try_lookup_layer_tensor(
-                weights,
-                layer,
-                "ffn_gate_shexp.weight",
-                &["mlp.shared_expert.gate_proj.weight"],
-            )?
-            .is_some();
+    let experts = load_cached_sparse_moe_experts(cfg, &layer_norms.tensors, n_exp, weights)?;
+    let has_shared_mlp = layer_norms.tensors.ffn_gate.is_some();
 
     if !has_shared_mlp {
         return dispatch_sparse_moe_dual_with_scratch(
@@ -3093,9 +3324,27 @@ fn run_moe_ffn_batch(
         geglu_buf.resize(need_mlp_buf, 0.0_f32);
     }
     run_dense_ffn_batch(
-        cfg, layer, m, norm, gate_buf, up_buf, geglu_buf, mlp_out, prequant, weights,
+        cfg,
+        layer,
+        m,
+        &layer_norms.tensors,
+        norm,
+        gate_buf,
+        up_buf,
+        geglu_buf,
+        mlp_out,
+        prequant,
+        weights,
     )?;
-    apply_optional_shared_expert_gate(cfg, layer, m, hidden, mlp_out, prequant, weights)?;
+    apply_optional_shared_expert_gate(
+        cfg,
+        m,
+        layer_norms.tensors.shexp_gate.as_deref(),
+        hidden,
+        mlp_out,
+        prequant,
+        weights,
+    )?;
     if let Some(post1) = layer_norms.post_ffw_1.as_deref() {
         norm_batch_rows(norm_tmp, mlp_out, post1, hidden_dim, cfg.rms_eps)?;
         mlp_out.copy_from_slice(norm_tmp);
@@ -3139,6 +3388,7 @@ fn execute_ffn_and_ple_batch(
     layer: usize,
     inputs: &[TokenInput<'_>],
     projected_layer_ple: Option<&[f32]>,
+    ple_embd_name: Option<&str>,
     layer_norms: &cache::CachedLayerNorms,
     hidden: &mut [f32],
     norm: &mut [f32],
@@ -3181,7 +3431,17 @@ fn execute_ffn_and_ple_batch(
         )?;
     } else {
         run_dense_ffn_batch(
-            cfg, layer, m, norm, gate_buf, up_buf, geglu_buf, proj, prequant, weights,
+            cfg,
+            layer,
+            m,
+            &layer_norms.tensors,
+            norm,
+            gate_buf,
+            up_buf,
+            geglu_buf,
+            proj,
+            prequant,
+            weights,
         )?;
     }
 
@@ -3204,6 +3464,8 @@ fn execute_ffn_and_ple_batch(
             ple_dim,
             inputs,
             projected_layer_ple,
+            ple_embd_name,
+            &layer_norms.tensors,
             hidden,
             proj,
             norm_tmp,
@@ -3228,12 +3490,14 @@ fn project_lm_head(
     cfg: &GemmaLayerConfig<'_>,
     normed_final: &[f32],
     logits: &mut [f32],
+    lm_head_name: Option<&str>,
     prequant: &mut PreQuantizedInput,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let hidden_dim = normed_final.len();
-    let head = if let Some(explicit_head) = try_lookup_tensor_aliases(weights, OUTPUT_HEAD_ALIASES)?
-    {
+    let head = if let Some(name) = lm_head_name {
+        weights.tensor(name)?
+    } else if let Some(explicit_head) = try_lookup_tensor_aliases(weights, OUTPUT_HEAD_ALIASES)? {
         explicit_head
     } else {
         lookup_tensor_aliases(weights, TOKEN_EMBD_ALIASES)?
@@ -3259,12 +3523,13 @@ struct GemmaTokenRun<'a, 'b> {
 fn resolve_single_token_input(
     cfg: &GemmaLayerConfig<'_>,
     input: TokenInput<'_>,
+    cached_embd_name: Option<&str>,
     hidden: &mut [f32],
     weights: &dyn ModelWeights,
 ) -> Result<u32, K3Error> {
     match input {
         TokenInput::TokenId(tid) => {
-            embed_token_hidden_into(cfg.architecture, tid, hidden, weights)?;
+            embed_token_hidden_into(cfg.architecture, tid, hidden, cached_embd_name, weights)?;
             Ok(tid)
         }
         TokenInput::SoftEmbed(embed) => {
@@ -3287,7 +3552,7 @@ fn resolve_single_token_input(
 fn finalize_gemma_logits(
     cfg: &GemmaLayerConfig<'_>,
     last_hidden: &[f32],
-    output_norm: &[f32],
+    cache: &GemmaModelCache,
     norm_buf: &mut [f32],
     logits_out: Option<&mut [f32]>,
     prequant: &mut PreQuantizedInput,
@@ -3296,8 +3561,15 @@ fn finalize_gemma_logits(
     if let Some(logits) = logits_out
         && !logits.is_empty()
     {
-        apply_norm(norm_buf, last_hidden, output_norm, cfg.rms_eps)?;
-        project_lm_head(cfg, norm_buf, logits, prequant, weights)?;
+        apply_norm(norm_buf, last_hidden, &cache.output_norm, cfg.rms_eps)?;
+        project_lm_head(
+            cfg,
+            norm_buf,
+            logits,
+            cache.lm_head_name.as_deref(),
+            prequant,
+            weights,
+        )?;
     }
     Ok(())
 }
@@ -3305,7 +3577,7 @@ fn finalize_gemma_logits(
 fn execute_gemma_token_cached(
     cfg: &GemmaLayerConfig<'_>,
     input: TokenInput<'_>,
-    step: StepPosition,
+    pos: usize,
     run: GemmaTokenRun<'_, '_>,
 ) -> Result<(), K3Error> {
     let GemmaTokenRun {
@@ -3316,18 +3588,30 @@ fn execute_gemma_token_cached(
         logits,
         weights,
     } = run;
-    let ple_token_id = resolve_single_token_input(cfg, input, &mut scratch.hidden, weights)?;
-    let has_projected_ple = compute_projected_ple_inputs(
+    let ple_token_id = resolve_single_token_input(
         cfg,
-        &[ple_token_id],
-        &scratch.hidden,
-        cache.per_layer_proj_norm.as_deref(),
-        &mut scratch.prequant,
-        &mut scratch.ple_proj_out,
-        &mut scratch.ple_row_tmp,
-        &mut scratch.ple_buf,
+        input,
+        cache.token_embd_name.as_deref(),
+        &mut scratch.hidden,
         weights,
     )?;
+    let has_projected_ple = if cache.ple_model_proj_name.is_some() {
+        compute_projected_ple_inputs(
+            cfg,
+            &[ple_token_id],
+            &scratch.hidden,
+            cache.per_layer_proj_norm.as_deref(),
+            cache.ple_embd_name.as_deref(),
+            cache.ple_model_proj_name.as_deref(),
+            &mut scratch.prequant,
+            &mut scratch.ple_proj_out,
+            &mut scratch.ple_row_tmp,
+            &mut scratch.ple_buf,
+            weights,
+        )?
+    } else {
+        false
+    };
     let single_input = [input];
 
     for (layer, layer_norms) in cache.layers.iter().enumerate().take(cfg.num_layers) {
@@ -3335,8 +3619,7 @@ fn execute_gemma_token_cached(
             cfg,
             layer,
             1,
-            step.pos,
-            step.seq_len,
+            pos,
             layer_norms,
             &mut scratch.hidden,
             &mut scratch.norm_hidden,
@@ -3361,6 +3644,7 @@ fn execute_gemma_token_cached(
             layer,
             &single_input,
             projected_slice,
+            cache.ple_embd_name.as_deref(),
             layer_norms,
             &mut scratch.hidden,
             &mut scratch.norm_hidden,
@@ -3382,7 +3666,7 @@ fn execute_gemma_token_cached(
     finalize_gemma_logits(
         cfg,
         &scratch.hidden,
-        &cache.output_norm,
+        cache,
         &mut scratch.norm_hidden,
         logits,
         &mut scratch.prequant,
@@ -3412,7 +3696,6 @@ struct GemmaBatchScratch {
     ple_row_tmp: Vec<f32>,
     ple_token_ids: Vec<u32>,
     prequant: PreQuantizedInput,
-    moe: MoEScratch,
 }
 
 impl GemmaBatchScratch {
@@ -3444,7 +3727,6 @@ impl GemmaBatchScratch {
             ple_row_tmp: Vec::new(),
             ple_token_ids: Vec::with_capacity(max_m),
             prequant: PreQuantizedInput::new(),
-            moe: MoEScratch::new(cfg.hidden_dim),
         }
     }
 }
@@ -3470,21 +3752,22 @@ fn execute_gemma_prefill_chunk(
     cfg: &GemmaLayerConfig<'_>,
     inputs: &[TokenInput<'_>],
     chunk_start_pos: usize,
-    total_seq_len: usize,
     cache: &GemmaModelCache,
     bs: &mut GemmaBatchScratch,
+    moe_scratch: &mut MoEScratch,
     kv_cache: &mut [f32],
     logits_out: Option<&mut [f32]>,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let m = inputs.len();
     let hidden_dim = cfg.hidden_dim;
+    let embd_name = cache.token_embd_name.as_deref();
     bs.ple_token_ids.clear();
     for (t, &inp) in inputs.iter().enumerate() {
         let dst = &mut bs.hidden[t * hidden_dim..(t + 1) * hidden_dim];
         match inp {
             TokenInput::TokenId(tid) => {
-                embed_token_hidden_into(cfg.architecture, tid, dst, weights)?;
+                embed_token_hidden_into(cfg.architecture, tid, dst, embd_name, weights)?;
                 bs.ple_token_ids.push(tid);
             }
             TokenInput::SoftEmbed(embed) => {
@@ -3495,17 +3778,23 @@ fn execute_gemma_prefill_chunk(
     }
 
     let ple_len = m * cfg.ple_dim.unwrap_or(0) * cfg.num_layers;
-    let has_projected_ple = compute_projected_ple_inputs(
-        cfg,
-        &bs.ple_token_ids,
-        &bs.hidden[..m * hidden_dim],
-        cache.per_layer_proj_norm.as_deref(),
-        &mut bs.prequant,
-        &mut bs.ple_proj_tmp,
-        &mut bs.ple_row_tmp,
-        &mut bs.ple_buf[..ple_len],
-        weights,
-    )?;
+    let has_projected_ple = if cache.ple_model_proj_name.is_some() {
+        compute_projected_ple_inputs(
+            cfg,
+            &bs.ple_token_ids,
+            &bs.hidden[..m * hidden_dim],
+            cache.per_layer_proj_norm.as_deref(),
+            cache.ple_embd_name.as_deref(),
+            cache.ple_model_proj_name.as_deref(),
+            &mut bs.prequant,
+            &mut bs.ple_proj_tmp,
+            &mut bs.ple_row_tmp,
+            &mut bs.ple_buf[..ple_len],
+            weights,
+        )?
+    } else {
+        false
+    };
 
     for (layer, layer_norms) in cache.layers.iter().enumerate().take(cfg.num_layers) {
         execute_attention_sublayer_batch(
@@ -3513,7 +3802,6 @@ fn execute_gemma_prefill_chunk(
             layer,
             m,
             chunk_start_pos,
-            total_seq_len,
             layer_norms,
             &mut bs.hidden[..m * hidden_dim],
             &mut bs.norm[..m * hidden_dim],
@@ -3538,6 +3826,7 @@ fn execute_gemma_prefill_chunk(
             layer,
             inputs,
             projected_slice,
+            cache.ple_embd_name.as_deref(),
             layer_norms,
             &mut bs.hidden[..m * hidden_dim],
             &mut bs.norm[..m * hidden_dim],
@@ -3551,7 +3840,7 @@ fn execute_gemma_prefill_chunk(
             &mut bs.ple_gated,
             &mut bs.ple_row_tmp,
             &mut bs.prequant,
-            &mut bs.moe,
+            moe_scratch,
             weights,
         )?;
     }
@@ -3559,7 +3848,7 @@ fn execute_gemma_prefill_chunk(
     finalize_gemma_logits(
         cfg,
         &bs.hidden[(m - 1) * hidden_dim..m * hidden_dim],
-        &cache.output_norm,
+        cache,
         &mut bs.norm[..hidden_dim],
         logits_out,
         &mut bs.prequant,
@@ -3650,57 +3939,57 @@ fn run_prefill_sequence(
     span: &PrefillSpan<'_>,
     cache: &GemmaModelCache,
     ctx: &mut ExecutionContext<'_>,
-    final_logits: &mut [f32],
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let total_tokens = span.end_pos - span.start_pos;
-    let compute_logits = !final_logits.is_empty();
+    let compute_logits = ctx.compute_logits();
+    let (logits_buf, kv_cache, _) = ctx.buffers_and_scratch_mut();
+    let mut final_logits = (compute_logits && !logits_buf.is_empty()).then_some(logits_buf);
     if total_tokens == 1 {
         let input = if let Some((embeds, _)) = span.soft_prompt {
             TokenInput::SoftEmbed(&embeds[..cfg.hidden_dim])
         } else {
             TokenInput::TokenId(span.discrete_tokens[0])
         };
-        let mut scratch = GemmaDecodeScratch::new(cfg);
-        let mut moe_scratch = MoEScratch::new(cfg.hidden_dim);
-        return execute_gemma_token_cached(
-            cfg,
-            input,
-            StepPosition {
-                pos: span.start_pos,
-                seq_len: span.end_pos,
-            },
-            GemmaTokenRun {
-                cache,
-                scratch: &mut scratch,
-                moe_scratch: &mut moe_scratch,
-                kv_cache: ctx.kv_cache_mut(),
-                logits: compute_logits.then_some(final_logits),
-                weights,
-            },
-        );
+        return with_tls_decode_scratch(cfg, |scratch, moe_scratch| {
+            execute_gemma_token_cached(
+                cfg,
+                input,
+                span.start_pos,
+                GemmaTokenRun {
+                    cache,
+                    scratch,
+                    moe_scratch,
+                    kv_cache,
+                    logits: final_logits,
+                    weights,
+                },
+            )
+        });
     }
 
     let inputs = collect_prefill_inputs(cfg, span.discrete_tokens, span.soft_prompt);
     let mut batch_scratch = GemmaBatchScratch::new(cfg, total_tokens.min(PREFILL_CHUNK_TOKENS));
-    let mut offset = 0usize;
-    while offset < total_tokens {
-        let chunk_len = (total_tokens - offset).min(PREFILL_CHUNK_TOKENS);
-        let is_last = offset + chunk_len == total_tokens;
-        execute_gemma_prefill_chunk(
-            cfg,
-            &inputs[offset..offset + chunk_len],
-            span.start_pos + offset,
-            span.end_pos,
-            cache,
-            &mut batch_scratch,
-            ctx.kv_cache_mut(),
-            (is_last && compute_logits).then_some(&mut *final_logits),
-            weights,
-        )?;
-        offset += chunk_len;
-    }
-    Ok(())
+    with_tls_moe_scratch(cfg.hidden_dim, |moe_scratch| {
+        let mut offset = 0usize;
+        while offset < total_tokens {
+            let chunk_len = (total_tokens - offset).min(PREFILL_CHUNK_TOKENS);
+            let is_last = offset + chunk_len == total_tokens;
+            execute_gemma_prefill_chunk(
+                cfg,
+                &inputs[offset..offset + chunk_len],
+                span.start_pos + offset,
+                cache,
+                &mut batch_scratch,
+                moe_scratch,
+                kv_cache,
+                if is_last { final_logits.take() } else { None },
+                weights,
+            )?;
+            offset += chunk_len;
+        }
+        Ok(())
+    })
 }
 
 fn execute_gemma_prefill(
@@ -3745,24 +4034,13 @@ fn execute_gemma_prefill(
     let _ = validate_kv_capacity(cfg, ctx.kv_cache().len(), end_pos)?;
 
     let cache = get_or_build_model_cache(cfg, weights)?;
-    let compute_logits = ctx.compute_logits();
-    let mut final_logits = if compute_logits {
-        vec![0.0_f32; ctx.logits().len()]
-    } else {
-        Vec::new()
-    };
-
     let span = PrefillSpan {
         discrete_tokens: &discrete_tokens,
         soft_prompt,
         start_pos,
         end_pos,
     };
-    run_prefill_sequence(cfg, &span, &cache, ctx, &mut final_logits, weights)?;
-
-    if compute_logits && !final_logits.is_empty() {
-        ctx.logits_mut().copy_from_slice(&final_logits);
-    }
+    run_prefill_sequence(cfg, &span, &cache, ctx, weights)?;
     ctx.advance_position(total_tokens)?;
     Ok(())
 }
@@ -3792,33 +4070,24 @@ fn execute_gemma_decode(
     let _ = validate_kv_capacity(cfg, ctx.kv_cache().len(), end_pos)?;
 
     let cache = get_or_build_model_cache(cfg, weights)?;
-    let mut scratch = GemmaDecodeScratch::new(cfg);
-    let mut moe_scratch = MoEScratch::new(cfg.hidden_dim);
     let compute_logits = ctx.compute_logits();
-    let mut step_logits = if compute_logits {
-        vec![0.0_f32; ctx.logits().len()]
-    } else {
-        Vec::new()
-    };
-    execute_gemma_token_cached(
-        cfg,
-        TokenInput::TokenId(tok),
-        StepPosition {
+    let (logits_buf, kv_cache, _) = ctx.buffers_and_scratch_mut();
+    let logits = (compute_logits && !logits_buf.is_empty()).then_some(logits_buf);
+    with_tls_decode_scratch(cfg, |scratch, moe_scratch| {
+        execute_gemma_token_cached(
+            cfg,
+            TokenInput::TokenId(tok),
             pos,
-            seq_len: end_pos,
-        },
-        GemmaTokenRun {
-            cache: &cache,
-            scratch: &mut scratch,
-            moe_scratch: &mut moe_scratch,
-            kv_cache: ctx.kv_cache_mut(),
-            logits: compute_logits.then_some(&mut step_logits[..]),
-            weights,
-        },
-    )?;
-    if compute_logits && !step_logits.is_empty() {
-        ctx.logits_mut().copy_from_slice(&step_logits);
-    }
+            GemmaTokenRun {
+                cache: &cache,
+                scratch,
+                moe_scratch,
+                kv_cache,
+                logits,
+                weights,
+            },
+        )
+    })?;
     ctx.advance_position(1)?;
     Ok(())
 }
@@ -3905,7 +4174,7 @@ fn validate_gemma_layer_weights(
             cfg.architecture,
             layer,
             "per_layer_post_norm.weight",
-            &["post_per_layer_input_norm.weight"],
+            &["post_norm.weight", "post_per_layer_input_norm.weight"],
             cfg.hidden_dim,
         )?;
     }

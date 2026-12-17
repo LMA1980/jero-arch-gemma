@@ -7,9 +7,12 @@ use jero_core::{K3Error, ModelWeights};
 use jero_kernels_rvv::PreQuantizedInput;
 
 use crate::GemmaLayerConfig;
+use crate::gemma4::precompute_layer_rope_inv_freq;
 use crate::weights::{
-    OUTPUT_NORM_ALIASES, PLE_PROJ_NORM_ALIASES, ROPE_FREQS_ALIASES, decode_1d_f32_strict,
-    lookup_layer_tensor, lookup_tensor_aliases, try_lookup_layer_tensor, try_lookup_tensor_aliases,
+    OUTPUT_HEAD_ALIASES, OUTPUT_NORM_ALIASES, PLE_EMBD_ALIASES, PLE_MODEL_PROJ_ALIASES,
+    PLE_PROJ_NORM_ALIASES, ROPE_FREQS_ALIASES, TOKEN_EMBD_ALIASES, decode_1d_f32_strict,
+    find_present_alias_name, find_present_layer_name, lookup_layer_tensor, lookup_tensor_aliases,
+    try_lookup_layer_tensor, try_lookup_tensor_aliases,
 };
 
 const MAX_CACHED_MODELS: usize = 8;
@@ -58,6 +61,8 @@ fn hash_config(cfg: &GemmaLayerConfig<'_>) -> u64 {
         cfg.n_heads_kv,
         cfg.head_dim,
         cfg.head_dim_swa.unwrap_or(0),
+        cfg.rotary_dim.unwrap_or(0),
+        cfg.rotary_dim_swa.unwrap_or(0),
         cfg.shared_kv_layers,
         cfg.ple_dim.unwrap_or(0),
         cfg.num_experts.unwrap_or(0),
@@ -67,6 +72,14 @@ fn hash_config(cfg: &GemmaLayerConfig<'_>) -> u64 {
         cfg.sliding_window_pattern.len(),
     ] {
         h = hash_usize(h, val);
+    }
+    for bits in [
+        cfg.rms_eps.to_bits(),
+        cfg.rope_freq_base_local.to_bits(),
+        cfg.rope_freq_base_global.to_bits(),
+        cfg.rope_scaling_factor_global.map_or(0, f32::to_bits),
+    ] {
+        h = fnv1a_step(h, &bits.to_le_bytes());
     }
     for &v in cfg.ffn_dim_per_layer {
         h = hash_usize(h, v);
@@ -84,12 +97,44 @@ fn hash_config(cfg: &GemmaLayerConfig<'_>) -> u64 {
 }
 
 #[derive(Debug)]
+pub(crate) enum CachedExpertNames {
+    PerExpert(Vec<[Arc<str>; 3]>),
+    FusedGateUp {
+        gate_up: Arc<str>,
+        down: Arc<str>,
+    },
+    StackedSplit {
+        gate: Arc<str>,
+        up: Arc<str>,
+        down: Arc<str>,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct CachedLayerTensors {
+    pub(crate) attn_q_or_fused: Arc<str>,
+    pub(crate) attn_is_fused: bool,
+    pub(crate) attn_k: Option<Arc<str>>,
+    pub(crate) attn_v: Option<Arc<str>>,
+    pub(crate) attn_o: Arc<str>,
+    pub(crate) ffn_gate: Option<Arc<str>>,
+    pub(crate) ffn_up: Option<Arc<str>>,
+    pub(crate) ffn_down: Option<Arc<str>>,
+    pub(crate) router: Option<Arc<str>>,
+    pub(crate) shexp_gate: Option<Arc<str>>,
+    pub(crate) experts: Option<CachedExpertNames>,
+    pub(crate) ple_inp_gate: Option<Arc<str>>,
+    pub(crate) ple_proj: Option<Arc<str>>,
+}
+
+#[derive(Debug)]
 pub(crate) struct CachedLayerNorms {
     pub(crate) attn: Arc<[f32]>,
     pub(crate) q: Option<Arc<[f32]>>,
     pub(crate) k: Option<Arc<[f32]>>,
     pub(crate) post_attn: Option<Arc<[f32]>>,
-    pub(crate) rope_freqs: Option<Arc<[f32]>>,
+    pub(crate) rope_rotary_dim: usize,
+    pub(crate) rope_inv_freq: Arc<[f32]>,
     pub(crate) ffn: Arc<[f32]>,
     pub(crate) post_ffw: Option<Arc<[f32]>>,
     pub(crate) post_ffw_1: Option<Arc<[f32]>>,
@@ -99,12 +144,17 @@ pub(crate) struct CachedLayerNorms {
     pub(crate) down_exps_scale: Option<Arc<[f32]>>,
     pub(crate) ple_post: Option<Arc<[f32]>>,
     pub(crate) out_scale: Option<f32>,
+    pub(crate) tensors: CachedLayerTensors,
 }
 
 #[derive(Debug)]
 pub(crate) struct GemmaModelCache {
     pub(crate) output_norm: Arc<[f32]>,
     pub(crate) per_layer_proj_norm: Option<Arc<[f32]>>,
+    pub(crate) token_embd_name: Option<Arc<str>>,
+    pub(crate) lm_head_name: Option<Arc<str>>,
+    pub(crate) ple_embd_name: Option<Arc<str>>,
+    pub(crate) ple_model_proj_name: Option<Arc<str>>,
     pub(crate) layers: Vec<CachedLayerNorms>,
 }
 
@@ -306,7 +356,7 @@ fn load_layer_tail_norms(
             cfg.architecture,
             layer,
             "per_layer_post_norm.weight",
-            &["post_per_layer_input_norm.weight"],
+            &["post_norm.weight", "post_per_layer_input_norm.weight"],
             cfg.hidden_dim,
             unit_offset,
         )?)
@@ -318,7 +368,11 @@ fn load_layer_tail_norms(
         cfg.architecture,
         layer,
         "out_scale.weight",
-        &["layer_scalar", "layer_scalar.weight"],
+        &[
+            "layer_output_scale.weight",
+            "layer_scalar",
+            "layer_scalar.weight",
+        ],
         1,
         false,
     )?
@@ -331,6 +385,315 @@ fn load_layer_tail_norms(
     })
 }
 
+fn require_layer_name(
+    weights: &dyn ModelWeights,
+    layer: usize,
+    gguf_suffix: &str,
+    hf_suffixes: &[&str],
+) -> Result<Arc<str>, K3Error> {
+    if let Some(name) = find_present_layer_name(weights, layer, gguf_suffix, hf_suffixes) {
+        return Ok(Arc::from(name));
+    }
+    let missing = format!("blk.{layer}.{gguf_suffix}");
+    let view = weights.tensor(&missing)?;
+    Ok(Arc::from(view.name()))
+}
+
+struct LayerAttnTensors {
+    q_or_fused: Arc<str>,
+    is_fused: bool,
+    k: Option<Arc<str>>,
+    v: Option<Arc<str>>,
+    o: Arc<str>,
+}
+
+fn resolve_layer_attn_tensors(
+    cfg: &GemmaLayerConfig<'_>,
+    layer: usize,
+    weights: &dyn ModelWeights,
+) -> Result<LayerAttnTensors, K3Error> {
+    let o = require_layer_name(
+        weights,
+        layer,
+        "attn_output.weight",
+        &["self_attn.o_proj.weight"],
+    )?;
+    if !cfg.has_kv(layer) {
+        let q = require_layer_name(
+            weights,
+            layer,
+            "attn_q.weight",
+            &["self_attn.q_proj.weight"],
+        )?;
+        return Ok(LayerAttnTensors {
+            q_or_fused: q,
+            is_fused: false,
+            k: None,
+            v: None,
+            o,
+        });
+    }
+    if let Some(qkv) = find_present_layer_name(
+        weights,
+        layer,
+        "attn_qkv.weight",
+        &["self_attn.qkv_proj.weight"],
+    ) && find_present_layer_name(
+        weights,
+        layer,
+        "attn_q.weight",
+        &["self_attn.q_proj.weight"],
+    )
+    .is_none()
+    {
+        return Ok(LayerAttnTensors {
+            q_or_fused: Arc::from(qkv),
+            is_fused: true,
+            k: None,
+            v: None,
+            o,
+        });
+    }
+    let q = require_layer_name(
+        weights,
+        layer,
+        "attn_q.weight",
+        &["self_attn.q_proj.weight"],
+    )?;
+    let k = require_layer_name(
+        weights,
+        layer,
+        "attn_k.weight",
+        &["self_attn.k_proj.weight"],
+    )?;
+    let v = if cfg.is_gemma4 {
+        find_present_layer_name(
+            weights,
+            layer,
+            "attn_v.weight",
+            &["self_attn.v_proj.weight"],
+        )
+        .map(Arc::from)
+    } else {
+        Some(require_layer_name(
+            weights,
+            layer,
+            "attn_v.weight",
+            &["self_attn.v_proj.weight"],
+        )?)
+    };
+    Ok(LayerAttnTensors {
+        q_or_fused: q,
+        is_fused: false,
+        k: Some(k),
+        v,
+        o,
+    })
+}
+
+fn resolve_dense_ffn_pair(
+    weights: &dyn ModelWeights,
+    layer: usize,
+    primary_gguf: &str,
+    primary_hf: &str,
+    shexp_gguf: &str,
+    shexp_hf: &str,
+) -> Result<Arc<str>, K3Error> {
+    if let Some(name) = find_present_layer_name(weights, layer, primary_gguf, &[primary_hf]) {
+        return Ok(Arc::from(name));
+    }
+    require_layer_name(weights, layer, shexp_gguf, &[shexp_hf])
+}
+
+struct DenseFfnNames {
+    gate: Arc<str>,
+    up: Arc<str>,
+    down: Arc<str>,
+}
+
+fn resolve_dense_ffn_names(
+    weights: &dyn ModelWeights,
+    layer: usize,
+) -> Result<DenseFfnNames, K3Error> {
+    let gate = resolve_dense_ffn_pair(
+        weights,
+        layer,
+        "ffn_gate.weight",
+        "mlp.gate_proj.weight",
+        "ffn_gate_shexp.weight",
+        "mlp.shared_expert.gate_proj.weight",
+    )?;
+    let up = resolve_dense_ffn_pair(
+        weights,
+        layer,
+        "ffn_up.weight",
+        "mlp.up_proj.weight",
+        "ffn_up_shexp.weight",
+        "mlp.shared_expert.up_proj.weight",
+    )?;
+    let down = resolve_dense_ffn_pair(
+        weights,
+        layer,
+        "ffn_down.weight",
+        "mlp.down_proj.weight",
+        "ffn_down_shexp.weight",
+        "mlp.shared_expert.down_proj.weight",
+    )?;
+    Ok(DenseFfnNames { gate, up, down })
+}
+
+fn resolve_expert_names(
+    weights: &dyn ModelWeights,
+    layer: usize,
+    n_exp: usize,
+) -> Result<CachedExpertNames, K3Error> {
+    if find_present_layer_name(
+        weights,
+        layer,
+        "ffn_gate_exps.0.weight",
+        &["mlp.experts.0.gate_proj.weight"],
+    )
+    .is_some()
+    {
+        let mut names = Vec::with_capacity(n_exp);
+        for e in 0..n_exp {
+            let gate = require_layer_name(
+                weights,
+                layer,
+                &format!("ffn_gate_exps.{e}.weight"),
+                &[&format!("mlp.experts.{e}.gate_proj.weight")],
+            )?;
+            let up = require_layer_name(
+                weights,
+                layer,
+                &format!("ffn_up_exps.{e}.weight"),
+                &[&format!("mlp.experts.{e}.up_proj.weight")],
+            )?;
+            let down = require_layer_name(
+                weights,
+                layer,
+                &format!("ffn_down_exps.{e}.weight"),
+                &[&format!("mlp.experts.{e}.down_proj.weight")],
+            )?;
+            names.push([gate, up, down]);
+        }
+        return Ok(CachedExpertNames::PerExpert(names));
+    }
+
+    let down = require_layer_name(
+        weights,
+        layer,
+        "ffn_down_exps.weight",
+        &["mlp.experts.down_proj.weight", "mlp.experts.down_proj"],
+    )?;
+    if let Some(gate_up) = find_present_layer_name(
+        weights,
+        layer,
+        "ffn_gate_up_exps.weight",
+        &[
+            "mlp.experts.gate_up_proj.weight",
+            "mlp.experts.gate_up_proj",
+        ],
+    ) {
+        return Ok(CachedExpertNames::FusedGateUp {
+            gate_up: Arc::from(gate_up),
+            down,
+        });
+    }
+    let gate = require_layer_name(
+        weights,
+        layer,
+        "ffn_gate_exps.weight",
+        &["mlp.experts.gate_proj.weight"],
+    )?;
+    let up = require_layer_name(
+        weights,
+        layer,
+        "ffn_up_exps.weight",
+        &["mlp.experts.up_proj.weight"],
+    )?;
+    Ok(CachedExpertNames::StackedSplit { gate, up, down })
+}
+
+fn resolve_layer_tensors(
+    cfg: &GemmaLayerConfig<'_>,
+    layer: usize,
+    weights: &dyn ModelWeights,
+) -> Result<CachedLayerTensors, K3Error> {
+    let attn = resolve_layer_attn_tensors(cfg, layer, weights)?;
+    let (router, shexp_gate, experts, has_shared_mlp) = if let Some(n_exp) = cfg.num_experts {
+        let router = require_layer_name(
+            weights,
+            layer,
+            "ffn_gate_inp.weight",
+            &["mlp.gate.weight", "mlp.router.weight", "router.weight"],
+        )?;
+        let shexp_gate = find_present_layer_name(
+            weights,
+            layer,
+            "ffn_gate_inp_shexp.weight",
+            &["mlp.shared_expert_gate.weight"],
+        )
+        .map(Arc::from);
+        let experts = resolve_expert_names(weights, layer, n_exp)?;
+        let has_shared =
+            find_present_layer_name(weights, layer, "ffn_gate.weight", &["mlp.gate_proj.weight"])
+                .is_some()
+                || find_present_layer_name(
+                    weights,
+                    layer,
+                    "ffn_gate_shexp.weight",
+                    &["mlp.shared_expert.gate_proj.weight"],
+                )
+                .is_some();
+        (Some(router), shexp_gate, Some(experts), has_shared)
+    } else {
+        (None, None, None, true)
+    };
+
+    let (ffn_gate, ffn_up, ffn_down) = if has_shared_mlp {
+        let names = resolve_dense_ffn_names(weights, layer)?;
+        (Some(names.gate), Some(names.up), Some(names.down))
+    } else {
+        (None, None, None)
+    };
+
+    let (ple_inp_gate, ple_proj) = if cfg.ple_dim.is_some() {
+        (
+            Some(require_layer_name(
+                weights,
+                layer,
+                "per_layer_inp_gate.weight",
+                &["inp_gate.weight", "per_layer_input_gate.weight"],
+            )?),
+            Some(require_layer_name(
+                weights,
+                layer,
+                "per_layer_proj.weight",
+                &["proj.weight", "per_layer_projection.weight"],
+            )?),
+        )
+    } else {
+        (None, None)
+    };
+
+    Ok(CachedLayerTensors {
+        attn_q_or_fused: attn.q_or_fused,
+        attn_is_fused: attn.is_fused,
+        attn_k: attn.k,
+        attn_v: attn.v,
+        attn_o: attn.o,
+        ffn_gate,
+        ffn_up,
+        ffn_down,
+        router,
+        shexp_gate,
+        experts,
+        ple_inp_gate,
+        ple_proj,
+    })
+}
+
 fn load_cached_layer_norms(
     cfg: &GemmaLayerConfig<'_>,
     layer: usize,
@@ -338,6 +701,8 @@ fn load_cached_layer_norms(
 ) -> Result<CachedLayerNorms, K3Error> {
     let unit_offset = cfg.norm_mode.is_unit_offset();
     let attn_norms = load_layer_attn_norms(cfg, layer, weights)?;
+    let (rope_rotary_dim, rope_inv_freq) =
+        precompute_layer_rope_inv_freq(cfg, layer, attn_norms.rope_freqs.as_deref())?;
     let ffn = load_cached_1d(
         weights,
         cfg.architecture,
@@ -390,13 +755,15 @@ fn load_cached_layer_norms(
         unit_offset,
     )?;
     let tail = load_layer_tail_norms(cfg, layer, weights)?;
+    let tensors = resolve_layer_tensors(cfg, layer, weights)?;
 
     Ok(CachedLayerNorms {
         attn: attn_norms.attn,
         q: attn_norms.q,
         k: attn_norms.k,
         post_attn: attn_norms.post_attn,
-        rope_freqs: attn_norms.rope_freqs,
+        rope_rotary_dim,
+        rope_inv_freq,
         ffn,
         post_ffw,
         post_ffw_1,
@@ -406,6 +773,7 @@ fn load_cached_layer_norms(
         down_exps_scale: tail.down_exps_scale,
         ple_post: tail.ple_post,
         out_scale: tail.out_scale,
+        tensors,
     })
 }
 
@@ -431,6 +799,20 @@ fn build_model_cache(
         None
     };
 
+    let token_embd_name: Option<Arc<str>> =
+        find_present_alias_name(weights, TOKEN_EMBD_ALIASES).map(Arc::from);
+    let lm_head_name = find_present_alias_name(weights, OUTPUT_HEAD_ALIASES)
+        .map(Arc::from)
+        .or_else(|| token_embd_name.clone());
+    let (ple_embd_name, ple_model_proj_name) = if cfg.ple_dim.is_some() {
+        (
+            find_present_alias_name(weights, PLE_EMBD_ALIASES).map(Arc::from),
+            find_present_alias_name(weights, PLE_MODEL_PROJ_ALIASES).map(Arc::from),
+        )
+    } else {
+        (None, None)
+    };
+
     let mut layers = Vec::with_capacity(cfg.num_layers);
     for layer in 0..cfg.num_layers {
         layers.push(load_cached_layer_norms(cfg, layer, weights)?);
@@ -439,6 +821,10 @@ fn build_model_cache(
     Ok(GemmaModelCache {
         output_norm,
         per_layer_proj_norm,
+        token_embd_name,
+        lm_head_name,
+        ple_embd_name,
+        ple_model_proj_name,
         layers,
     })
 }
@@ -492,35 +878,65 @@ pub(crate) struct GemmaDecodeScratch {
     pub(crate) prequant: PreQuantizedInput,
 }
 
+fn resize_zero(buf: &mut Vec<f32>, len: usize) {
+    if buf.len() != len {
+        buf.resize(len, 0.0_f32);
+    }
+}
+
 impl GemmaDecodeScratch {
     pub(crate) fn new(cfg: &GemmaLayerConfig<'_>) -> Self {
+        let mut scratch = Self {
+            hidden: Vec::new(),
+            norm_hidden: Vec::new(),
+            q: Vec::new(),
+            k: Vec::new(),
+            v: Vec::new(),
+            attn_out: Vec::new(),
+            proj_attn: Vec::new(),
+            norm_tmp: Vec::new(),
+            gate: Vec::new(),
+            up: Vec::new(),
+            geglu: Vec::new(),
+            ffn_out: Vec::new(),
+            mlp_out: Vec::new(),
+            head_norm_tmp: Vec::new(),
+            scores_scratch: Vec::new(),
+            ple_buf: Vec::new(),
+            ple_gate_out: Vec::new(),
+            ple_gated: Vec::new(),
+            ple_proj_out: Vec::new(),
+            ple_row_tmp: Vec::new(),
+            prequant: PreQuantizedInput::new(),
+        };
+        scratch.ensure_capacity(cfg);
+        scratch
+    }
+
+    pub(crate) fn ensure_capacity(&mut self, cfg: &GemmaLayerConfig<'_>) {
         let q_dim = cfg.max_q_dim();
         let kv_dim = cfg.max_kv_dim();
         let head_dim = cfg.max_head_dim();
         let ffn_dim = cfg.max_dense_ffn_dim().max(1);
         let ple_dim = cfg.ple_dim.unwrap_or(0);
-        Self {
-            hidden: vec![0.0_f32; cfg.hidden_dim],
-            norm_hidden: vec![0.0_f32; cfg.hidden_dim],
-            q: vec![0.0_f32; q_dim],
-            k: vec![0.0_f32; kv_dim],
-            v: vec![0.0_f32; kv_dim],
-            attn_out: vec![0.0_f32; q_dim],
-            proj_attn: vec![0.0_f32; cfg.hidden_dim],
-            norm_tmp: vec![0.0_f32; cfg.hidden_dim],
-            gate: vec![0.0_f32; ffn_dim],
-            up: vec![0.0_f32; ffn_dim],
-            geglu: vec![0.0_f32; ffn_dim],
-            ffn_out: vec![0.0_f32; cfg.hidden_dim],
-            mlp_out: vec![0.0_f32; cfg.hidden_dim],
-            head_norm_tmp: vec![0.0_f32; head_dim],
-            scores_scratch: Vec::new(),
-            ple_buf: vec![0.0_f32; ple_dim * cfg.num_layers],
-            ple_gate_out: vec![0.0_f32; ple_dim],
-            ple_gated: vec![0.0_f32; ple_dim],
-            ple_proj_out: vec![0.0_f32; cfg.hidden_dim],
-            ple_row_tmp: Vec::new(),
-            prequant: PreQuantizedInput::new(),
-        }
+        resize_zero(&mut self.hidden, cfg.hidden_dim);
+        resize_zero(&mut self.norm_hidden, cfg.hidden_dim);
+        resize_zero(&mut self.q, q_dim);
+        resize_zero(&mut self.k, kv_dim);
+        resize_zero(&mut self.v, kv_dim);
+        resize_zero(&mut self.attn_out, q_dim);
+        resize_zero(&mut self.proj_attn, cfg.hidden_dim);
+        resize_zero(&mut self.norm_tmp, cfg.hidden_dim);
+        resize_zero(&mut self.gate, ffn_dim);
+        resize_zero(&mut self.up, ffn_dim);
+        resize_zero(&mut self.geglu, ffn_dim);
+        resize_zero(&mut self.ffn_out, cfg.hidden_dim);
+        resize_zero(&mut self.mlp_out, cfg.hidden_dim);
+        resize_zero(&mut self.head_norm_tmp, head_dim);
+        resize_zero(&mut self.ple_buf, ple_dim * cfg.num_layers);
+        resize_zero(&mut self.ple_gate_out, ple_dim);
+        resize_zero(&mut self.ple_gated, ple_dim);
+        resize_zero(&mut self.ple_proj_out, cfg.hidden_dim);
+        self.prequant.begin_batch(0, 0);
     }
 }

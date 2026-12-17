@@ -1,12 +1,13 @@
 //! Gemma 4 architecture helpers: hybrid SWA/global metadata parsing, proportional `RoPE`
 //! with optional `rope_freqs.weight`, scale-free `RMSNorm`, and `PLE` input projection.
 
+use std::sync::Arc;
+
 use jero_core::{
     GgufArray, GgufFile, GgufValue, K3Error, ModelWeights, SafeTensorsFile, TensorDescriptor,
 };
 use jero_kernels_rvv::{
-    BaselineKernel, PreQuantizedInput, RopeScalingConfig, RopeType, VectorKernel,
-    apply_rope_inplace_with_layout, apply_rope_with_inv_freq_and_layout, dequantize_token_row,
+    BaselineKernel, PreQuantizedInput, RopeScalingConfig, VectorKernel, dequantize_token_row,
     precompute_rope_inv_freq,
 };
 
@@ -19,8 +20,6 @@ use crate::{
     parse_gguf_linear_rope_factor, parse_st_attn_scale, parse_st_f32, parse_st_linear_rope_factor,
     parse_st_usize,
 };
-
-const MAX_STACK_ROPE_PAIRS: usize = 256;
 
 pub(crate) fn parse_gguf_bool_array(gguf: &GgufFile<'_>, keys: &[&str]) -> Option<Vec<bool>> {
     for &key in keys {
@@ -704,19 +703,16 @@ pub(crate) fn apply_scale_free_rmsnorm_vec(
     Ok(())
 }
 
-pub(crate) fn apply_gemma_layer_rope(
+/// Precomputes the `(effective_rotary_dim, inv_freq)` table once for a single transformer layer
+/// so per-token `RoPE` avoids repeated `powf` evaluation and temporary allocations.
+pub(crate) fn precompute_layer_rope_inv_freq(
     cfg: &GemmaLayerConfig<'_>,
     layer: usize,
     rope_freqs: Option<&[f32]>,
-    buf: &mut [f32],
-    n_heads: usize,
-    start_pos: usize,
-    seq_len: usize,
-) -> Result<(), K3Error> {
+) -> Result<(usize, Arc<[f32]>), K3Error> {
     let head_dim = cfg.layer_head_dim(layer);
     let rotary_dim = cfg.layer_rotary_dim(layer);
     let (theta, scaling) = cfg.rope_theta_and_scaling(layer);
-    let stride = n_heads * head_dim;
 
     if let Some(factors) = rope_freqs {
         let half = head_dim / 2;
@@ -729,7 +725,7 @@ pub(crate) fn apply_gemma_layer_rope(
                 ),
             ));
         }
-        let mut inv_freq = precompute_rope_inv_freq(head_dim, theta, scaling.as_ref(), seq_len)?;
+        let mut inv_freq = precompute_rope_inv_freq(head_dim, theta, scaling.as_ref(), 1)?;
         for (inv, &factor) in inv_freq.iter_mut().zip(factors.iter()) {
             *inv = if factor.is_finite() && factor.abs() > 0.0 && factor.abs() < 1e20 {
                 *inv / factor
@@ -737,17 +733,7 @@ pub(crate) fn apply_gemma_layer_rope(
                 0.0_f32
             };
         }
-        for (offset, tok) in buf.chunks_exact_mut(stride).enumerate() {
-            apply_rope_with_inv_freq_and_layout(
-                tok,
-                head_dim,
-                head_dim,
-                RopeType::NeoX,
-                start_pos + offset,
-                &inv_freq,
-            )?;
-        }
-        return Ok(());
+        return Ok((head_dim, Arc::from(inv_freq)));
     }
 
     if cfg.is_gemma4 && rotary_dim < head_dim {
@@ -761,14 +747,7 @@ pub(crate) fn apply_gemma_layer_rope(
             reason = "head_dim fits comfortably in f32"
         )]
         let head_dim_f32 = head_dim as f32;
-        let mut inv_stack = [0.0_f32; MAX_STACK_ROPE_PAIRS];
-        let mut inv_heap = Vec::new();
-        let inv_freq: &mut [f32] = if half <= MAX_STACK_ROPE_PAIRS {
-            &mut inv_stack[..half]
-        } else {
-            inv_heap.resize(half, 0.0_f32);
-            &mut inv_heap
-        };
+        let mut inv_freq = vec![0.0_f32; half];
         for (i, slot) in inv_freq.iter_mut().enumerate() {
             #[expect(
                 clippy::cast_precision_loss,
@@ -777,32 +756,11 @@ pub(crate) fn apply_gemma_layer_rope(
             let exponent = (2 * i) as f32 / head_dim_f32;
             *slot = (1.0_f32 / theta.powf(exponent)) / linear_factor;
         }
-        for (offset, tok) in buf.chunks_exact_mut(stride).enumerate() {
-            apply_rope_with_inv_freq_and_layout(
-                tok,
-                head_dim,
-                rotary_dim,
-                RopeType::NeoX,
-                start_pos + offset,
-                inv_freq,
-            )?;
-        }
-        return Ok(());
+        return Ok((rotary_dim, Arc::from(inv_freq)));
     }
 
-    for (offset, tok) in buf.chunks_exact_mut(stride).enumerate() {
-        apply_rope_inplace_with_layout(
-            tok,
-            head_dim,
-            rotary_dim,
-            RopeType::NeoX,
-            start_pos + offset,
-            seq_len,
-            theta,
-            scaling.as_ref(),
-        )?;
-    }
-    Ok(())
+    let inv_freq = precompute_rope_inv_freq(rotary_dim, theta, scaling.as_ref(), 1)?;
+    Ok((rotary_dim, Arc::from(inv_freq)))
 }
 
 #[expect(
@@ -814,6 +772,8 @@ pub(crate) fn compute_projected_ple_inputs(
     token_ids: &[u32],
     hidden_batch: &[f32],
     proj_norm_w: Option<&[f32]>,
+    ple_embd_name: Option<&str>,
+    ple_model_proj_name: Option<&str>,
     prequant: &mut PreQuantizedInput,
     proj_buf: &mut Vec<f32>,
     row_tmp: &mut Vec<f32>,
@@ -823,8 +783,13 @@ pub(crate) fn compute_projected_ple_inputs(
     let Some(ple_dim) = cfg.ple_dim else {
         return Ok(false);
     };
-    let Some(model_proj) = try_lookup_tensor_aliases(weights, PLE_MODEL_PROJ_ALIASES)? else {
-        return Ok(false);
+    let model_proj = if let Some(name) = ple_model_proj_name {
+        weights.tensor(name)?
+    } else {
+        let Some(found) = try_lookup_tensor_aliases(weights, PLE_MODEL_PROJ_ALIASES)? else {
+            return Ok(false);
+        };
+        found
     };
     let Some(proj_norm) = proj_norm_w else {
         return Err(capability_err(
@@ -838,7 +803,10 @@ pub(crate) fn compute_projected_ple_inputs(
         .ok_or_else(|| tensor_bounds_err(&model_proj, "PLE total width overflowed usize"))?;
     let model_proj =
         validate_2d_matvec_view(model_proj, cfg.architecture, cfg.hidden_dim, total_ple)?;
-    let ple_embd = lookup_tensor_aliases(weights, PLE_EMBD_ALIASES)?;
+    let ple_embd = match ple_embd_name {
+        Some(name) => weights.tensor(name)?,
+        None => lookup_tensor_aliases(weights, PLE_EMBD_ALIASES)?,
+    };
 
     proj_buf.resize(m * total_ple, 0.0_f32);
     prequant.begin_batch(m, cfg.hidden_dim);
