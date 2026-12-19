@@ -540,7 +540,9 @@ pub(crate) fn hydrate_gemma4_from_safetensors(st: &SafeTensorsFile<'_>, recipe: 
     if let Some(global_hd) = parse_st_usize(st, &["global_head_dim"])
         && global_hd >= 2
     {
-        recipe.head_dim_swa = Some(recipe.head_dim);
+        if recipe.head_dim < global_hd {
+            recipe.head_dim_swa = Some(recipe.head_dim);
+        }
         recipe.head_dim = global_hd;
     } else if let Some(swa_hd) = parse_st_usize(
         st,

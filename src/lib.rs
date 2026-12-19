@@ -2004,14 +2004,34 @@ impl GemmaLayerConfig<'_> {
                     format!("layer {l} invalid rotary_dim ({rot}) for head_dim ({hd})"),
                 ));
             }
-            if !self.has_kv(l) && self.kv_source_layer(l).is_none() {
-                return Err(capability_err(
-                    arch,
-                    format!(
-                        "KV-sharing layer {l} has no preceding non-shared layer of matching SWA type"
-                    ),
-                ));
+            if !self.has_kv(l) {
+                let Some(src) = self.kv_source_layer(l) else {
+                    return Err(capability_err(
+                        arch,
+                        format!(
+                            "KV-sharing layer {l} has no preceding non-shared layer of matching SWA type"
+                        ),
+                    ));
+                };
+                if self.layer_n_heads_kv(src) != self.layer_n_heads_kv(l) {
+                    return Err(capability_err(
+                        arch,
+                        format!(
+                            "KV-sharing layer {l} n_heads_kv ({}) does not match source layer {src} ({})",
+                            self.layer_n_heads_kv(l),
+                            self.layer_n_heads_kv(src),
+                        ),
+                    ));
+                }
             }
+        }
+        if let Some(ple_dim) = self.ple_dim
+            && ple_dim.checked_mul(self.num_layers).is_none()
+        {
+            return Err(capability_err(
+                arch,
+                "ple_dim * num_layers overflowed usize",
+            ));
         }
         Ok(())
     }
@@ -3304,9 +3324,17 @@ fn run_moe_ffn_batch(
     let has_shared_mlp = layer_norms.tensors.ffn_gate.is_some();
 
     if !has_shared_mlp {
-        return dispatch_sparse_moe_dual_with_scratch(
-            proj,
+        prepare_gemma4_moe_router_and_expert_inputs(
+            hidden_dim,
+            cfg.rms_eps,
+            layer_norms,
+            hidden,
             norm,
+            norm_tmp,
+        )?;
+        dispatch_sparse_moe_dual_with_scratch(
+            proj,
+            norm_tmp,
             norm,
             m,
             &router_view,
@@ -3314,7 +3342,12 @@ fn run_moe_ffn_batch(
             layer_norms.down_exps_scale.as_deref(),
             top_k,
             moe_scratch,
-        );
+        )?;
+        if let Some(post2) = layer_norms.post_ffw_2.as_deref() {
+            norm_batch_rows(norm_tmp, proj, post2, hidden_dim, cfg.rms_eps)?;
+            proj.copy_from_slice(norm_tmp);
+        }
+        return Ok(());
     }
 
     let need_mlp_buf = m * cfg.layer_ffn_dim(layer);
