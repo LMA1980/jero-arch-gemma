@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use jero_core::gguf::test_helpers::write_gguf_value;
 use jero_core::safetensors::test_helpers::create_synthetic_safetensors;
 use jero_core::{
-    ArchRecipe, ExecutionContext, GGUF_MAGIC, GGUF_VERSION_V3, GgufFile, GgufValue, K3Error,
-    ModelWeights, QuantType, SafeTensorsFile, TensorView, align_up,
+    ArchRecipe, ExecutionContext, GGUF_MAGIC, GGUF_VERSION_V3, GgufArray, GgufFile, GgufValue,
+    K3Error, ModelWeights, QuantType, SafeTensorsFile, TensorView, align_up,
 };
 
 use super::{
@@ -1874,4 +1874,510 @@ fn test_q8_0_batched_prefill_and_prequant_decode_parity() {
             "Q8_0 batched prefill vs M=1 sequential diverged at logit {idx}: {a} vs {b}"
         );
     }
+}
+
+#[test]
+fn test_gemma4_admits_all_iq_quant_types() {
+    let recipe = Gemma4Recipe::new();
+    let gemma3 = GemmaRecipe::new_gemma3();
+    let iq_variants = [
+        QuantType::IQ2_XXS,
+        QuantType::IQ2_XS,
+        QuantType::IQ2_S,
+        QuantType::IQ1_S,
+        QuantType::IQ1_M,
+        QuantType::IQ3_XXS,
+        QuantType::IQ3_S,
+        QuantType::IQ4_XS,
+        QuantType::IQ4_NL,
+    ];
+    for q in iq_variants {
+        assert!(recipe.supports_quant(q), "Gemma4 must admit {q:?}");
+        assert!(gemma3.supports_quant(q), "Gemma3 must admit {q:?}");
+    }
+    assert!(!recipe.supports_quant(QuantType::TQ1_0));
+
+    let iq4_xs_raw = vec![0_u8; QuantType::IQ4_XS.block_bytes() * 2];
+    let iq_view =
+        TensorView::from_bytes("iq4_xs_proj", QuantType::IQ4_XS, &[256, 2], 0, &iq4_xs_raw)
+            .expect("IQ4_XS tensor view");
+    let input = vec![0.25_f32; 256];
+    let mut out = [0.0_f32; 2];
+    matvec_any(&mut out, &iq_view, &input).expect("IQ4_XS matvec_any succeeds");
+    assert!(out.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn test_gemma4_gguf_and_st_hybrid_geometry_hydration() {
+    assert_eq!(Gemma4Recipe::new().attn_scale, Some(1.0));
+
+    let swa_pattern = vec![true, false, true, false];
+    let gguf_kvs = [
+        ("gemma4.block_count", GgufValue::Uint32(4)),
+        ("gemma4.embedding_length", GgufValue::Uint32(16)),
+        ("gemma4.feed_forward_length", GgufValue::Uint32(16)),
+        ("gemma4.attention.head_count", GgufValue::Uint32(2)),
+        ("gemma4.attention.head_count_kv", GgufValue::Uint32(1)),
+        ("gemma4.attention.key_length", GgufValue::Uint32(8)),
+        ("gemma4.attention.key_length_swa", GgufValue::Uint32(4)),
+        ("gemma4.attention.sliding_window", GgufValue::Uint32(4)),
+        ("gemma4.attention.shared_kv_layers", GgufValue::Uint32(2)),
+        (
+            "gemma4.attention.sliding_window_pattern",
+            GgufValue::Array(GgufArray::Bool(swa_pattern)),
+        ),
+        ("gemma4.rope.freq_base", GgufValue::Float32(1_000_000.0)),
+        ("gemma4.rope.freq_base_swa", GgufValue::Float32(10_000.0)),
+        ("gemma4.rope.dimension_count", GgufValue::Uint32(4)),
+        (
+            "gemma4.embedding_length_per_layer_input",
+            GgufValue::Uint32(8),
+        ),
+        ("gemma4.final_logit_softcapping", GgufValue::Float32(30.0)),
+        ("gemma4.use_double_wide_mlp", GgufValue::Bool(true)),
+    ];
+    let gguf_bytes = create_gguf_with_payloads("gemma4", 32, &gguf_kvs, &[]);
+    let gguf_file = GgufFile::parse(&gguf_bytes).expect("parse gemma4 gguf");
+    let recipe = Gemma4Recipe::from_gguf(&gguf_file).expect("hydrate gemma4 gguf");
+
+    assert_eq!(recipe.attn_scale, Some(1.0));
+    assert_eq!(recipe.shared_kv_layers, 2);
+    assert_eq!(recipe.n_layer_kv_from_start(), 2);
+    assert!(recipe.has_kv(0) && recipe.has_kv(1));
+    assert!(!recipe.has_kv(2) && !recipe.has_kv(3));
+    assert_eq!(recipe.kv_source_layer(2), Some(0));
+    assert_eq!(recipe.kv_source_layer(3), Some(1));
+    assert_eq!(recipe.layer_head_dim(0), 4);
+    assert_eq!(recipe.layer_head_dim(1), 8);
+    assert_eq!(recipe.layer_rotary_dim(0), 4);
+    assert_eq!(recipe.layer_rotary_dim(1), 4);
+    assert_eq!(recipe.layer_ffn_dim(0), 16);
+    assert_eq!(recipe.layer_ffn_dim(2), 32);
+    assert_eq!(recipe.ple_dim, Some(8));
+    assert_eq!(recipe.final_logit_softcap, Some(30.0));
+    assert!((recipe.layer_rope_theta(0) - 10_000.0).abs() < f32::EPSILON);
+    assert!((recipe.layer_rope_theta(1) - 1_000_000.0).abs() < f32::EPSILON);
+
+    let st_bytes = create_synthetic_safetensors(
+        &[
+            ("general.architecture", "gemma4"),
+            ("num_hidden_layers", "4"),
+            ("hidden_size", "16"),
+            ("intermediate_size", "16"),
+            ("num_attention_heads", "2"),
+            ("num_key_value_heads", "1"),
+            ("head_dim", "4"),
+            ("global_head_dim", "8"),
+            ("num_kv_shared_layers", "2"),
+            (
+                "layer_types",
+                "sliding_attention,full_attention,sliding_attention,full_attention",
+            ),
+            ("partial_rotary_factor", "0.5"),
+            ("rope_local_base_freq", "10000.0"),
+            ("use_double_wide_mlp", "true"),
+            ("hidden_size_per_layer_input", "8"),
+        ],
+        &[],
+    );
+    let st_file = SafeTensorsFile::from_bytes(&st_bytes).expect("parse gemma4 st");
+    let st_recipe = Gemma4Recipe::from_safetensors(&st_file).expect("hydrate gemma4 st");
+    assert_eq!(st_recipe.head_dim_swa, Some(4));
+    assert_eq!(st_recipe.head_dim, 8);
+    assert_eq!(st_recipe.rotary_dim, Some(4));
+    assert_eq!(st_recipe.kv_source_layer(2), Some(0));
+    assert_eq!(st_recipe.kv_source_layer(3), Some(1));
+    assert_eq!(st_recipe.layer_ffn_dim(3), 32);
+    assert_eq!(st_recipe.ple_dim, Some(8));
+}
+
+fn populate_gemma4_e4b_layer(
+    map: &mut MapWeights,
+    l: usize,
+    has_kv: bool,
+    head_dim: usize,
+    ffn_dim: usize,
+    ple_dim: usize,
+) {
+    let hidden = 16;
+    let q_dim = 2 * head_dim;
+    let kv_dim = head_dim;
+    let s = 10 + l * 19;
+    map.insert_f32(
+        &format!("blk.{l}.attn_norm.weight"),
+        &[hidden],
+        &deterministic_pattern(hidden, s, 0.05),
+    );
+    map.insert_f32(
+        &format!("blk.{l}.attn_q.weight"),
+        &[hidden, q_dim],
+        &deterministic_pattern(hidden * q_dim, s + 1, 0.04),
+    );
+    map.insert_f32(
+        &format!("blk.{l}.attn_q_norm.weight"),
+        &[head_dim],
+        &deterministic_pattern(head_dim, s + 2, 0.05),
+    );
+    if has_kv {
+        map.insert_f32(
+            &format!("blk.{l}.attn_k.weight"),
+            &[hidden, kv_dim],
+            &deterministic_pattern(hidden * kv_dim, s + 3, 0.04),
+        );
+        map.insert_f32(
+            &format!("blk.{l}.attn_k_norm.weight"),
+            &[head_dim],
+            &deterministic_pattern(head_dim, s + 4, 0.05),
+        );
+        // Omit attn_v.weight on layer 0 to verify Kcur fallback + scale-free V RMSNorm!
+        if l != 0 {
+            map.insert_f32(
+                &format!("blk.{l}.attn_v.weight"),
+                &[hidden, kv_dim],
+                &deterministic_pattern(hidden * kv_dim, s + 5, 0.04),
+            );
+        }
+    }
+    map.insert_f32(
+        &format!("blk.{l}.attn_output.weight"),
+        &[q_dim, hidden],
+        &deterministic_pattern(q_dim * hidden, s + 6, 0.04),
+    );
+    map.insert_f32(
+        &format!("blk.{l}.post_attention_norm.weight"),
+        &[hidden],
+        &deterministic_pattern(hidden, s + 7, 0.05),
+    );
+    map.insert_f32(
+        &format!("blk.{l}.ffn_norm.weight"),
+        &[hidden],
+        &deterministic_pattern(hidden, s + 8, 0.05),
+    );
+    map.insert_f32(
+        &format!("blk.{l}.ffn_gate.weight"),
+        &[hidden, ffn_dim],
+        &deterministic_pattern(hidden * ffn_dim, s + 9, 0.03),
+    );
+    map.insert_f32(
+        &format!("blk.{l}.ffn_up.weight"),
+        &[hidden, ffn_dim],
+        &deterministic_pattern(hidden * ffn_dim, s + 10, 0.03),
+    );
+    map.insert_f32(
+        &format!("blk.{l}.ffn_down.weight"),
+        &[ffn_dim, hidden],
+        &deterministic_pattern(ffn_dim * hidden, s + 11, 0.03),
+    );
+    map.insert_f32(
+        &format!("blk.{l}.post_ffw_norm.weight"),
+        &[hidden],
+        &deterministic_pattern(hidden, s + 12, 0.05),
+    );
+    map.insert_f32(
+        &format!("blk.{l}.per_layer_inp_gate.weight"),
+        &[hidden, ple_dim],
+        &deterministic_pattern(hidden * ple_dim, s + 13, 0.04),
+    );
+    map.insert_f32(
+        &format!("blk.{l}.per_layer_proj.weight"),
+        &[ple_dim, hidden],
+        &deterministic_pattern(ple_dim * hidden, s + 14, 0.04),
+    );
+    map.insert_f32(
+        &format!("blk.{l}.per_layer_post_norm.weight"),
+        &[hidden],
+        &deterministic_pattern(hidden, s + 15, 0.05),
+    );
+    map.insert_f32(&format!("blk.{l}.out_scale.weight"), &[1], &[0.85]);
+}
+
+#[test]
+fn test_gemma4_e4b_hybrid_kv_sharing_ple_and_batched_parity() {
+    let mut recipe = Gemma4Recipe::new_edge_ple(8);
+    recipe.num_layers = 4;
+    recipe.hidden_dim = 16;
+    recipe.ffn_dim = 12;
+    recipe.n_heads_q = 2;
+    recipe.n_heads_kv = 1;
+    recipe.head_dim = 8;
+    recipe.head_dim_swa = Some(4);
+    recipe.sliding_window_pattern = vec![true, false, true, false];
+    recipe.shared_kv_layers = 2;
+    recipe.use_double_wide_mlp = true;
+    recipe.sliding_window = 3;
+    recipe.vocab_size = 16;
+    recipe.final_logit_softcap = Some(15.0);
+
+    let mut weights = MapWeights::new();
+    weights.insert_f32(
+        "token_embd.weight",
+        &[16, 16],
+        &deterministic_pattern(256, 1, 0.05),
+    );
+    weights.insert_f32(
+        "output_norm.weight",
+        &[16],
+        &deterministic_pattern(16, 2, 0.05),
+    );
+    weights.insert_f32(
+        "output.weight",
+        &[16, 16],
+        &deterministic_pattern(256, 3, 0.05),
+    );
+    weights.insert_f32(
+        "per_layer_token_embd.weight",
+        &[8 * 4, 16],
+        &deterministic_pattern(8 * 4 * 16, 4, 0.04),
+    );
+    weights.insert_f32(
+        "per_layer_model_proj.weight",
+        &[16, 8 * 4],
+        &deterministic_pattern(16 * 8 * 4, 5, 0.04),
+    );
+    weights.insert_f32(
+        "per_layer_proj_norm.weight",
+        &[8],
+        &deterministic_pattern(8, 6, 0.05),
+    );
+    weights.insert_f32("rope_freqs.weight", &[4], &[1.0, 1.0, 1e30, 1e30]);
+    for l in 0..4 {
+        populate_gemma4_e4b_layer(
+            &mut weights,
+            l,
+            recipe.has_kv(l),
+            recipe.layer_head_dim(l),
+            recipe.layer_ffn_dim(l),
+            8,
+        );
+    }
+
+    let tokens = [1_u32, 4, 7, 2];
+    let kv_len = 4 * 2 * 16 * 8;
+    let mut logits_batch = vec![0.0_f32; 16];
+    let mut kv_batch = vec![0.0_f32; kv_len];
+    let mut ctx_batch =
+        ExecutionContext::new(&tokens, 16, &mut logits_batch, &mut kv_batch).unwrap();
+    recipe
+        .prefill_step(&mut ctx_batch, &weights)
+        .expect("gemma4 E4B batched prefill");
+    ctx_batch.prepare_decode(5).unwrap();
+    recipe
+        .decode_step(&mut ctx_batch, &weights)
+        .expect("gemma4 E4B decode");
+
+    let mut logits_seq = vec![0.0_f32; 16];
+    let mut kv_seq = vec![0.0_f32; kv_len];
+    for (idx, &tok) in tokens.iter().enumerate() {
+        let one = [tok];
+        let mut ctx_t = ExecutionContext::new(&one, 16, &mut logits_seq, &mut kv_seq).unwrap();
+        ctx_t.advance_position(idx).unwrap();
+        recipe.prefill_step(&mut ctx_t, &weights).unwrap();
+    }
+    let mut ctx_dec = ExecutionContext::new(&[], 16, &mut logits_seq, &mut kv_seq).unwrap();
+    ctx_dec.advance_position(tokens.len()).unwrap();
+    ctx_dec.prepare_decode(5).unwrap();
+    recipe.decode_step(&mut ctx_dec, &weights).unwrap();
+
+    for (idx, (&a, &b)) in logits_batch.iter().zip(logits_seq.iter()).enumerate() {
+        assert!(a.is_finite() && a.abs() <= 15.0 + 1e-5);
+        assert!(
+            (a - b).abs() < 1e-4,
+            "E4B batched vs seq diverged at {idx}: {a} vs {b}"
+        );
+    }
+}
+
+fn populate_gemma4_26b_a4b_layer(map: &mut MapWeights, l: usize, hd: usize) {
+    let q_dim = 2 * hd;
+    let s = 30 + l * 23;
+    for (suffix, shape, seed, scale) in [
+        ("attn_norm.weight", vec![16], s, 0.05),
+        ("attn_q.weight", vec![16, q_dim], s + 1, 0.04),
+        ("attn_k.weight", vec![16, hd], s + 2, 0.04),
+        ("attn_q_norm.weight", vec![hd], s + 3, 0.05),
+        ("attn_k_norm.weight", vec![hd], s + 4, 0.05),
+        ("attn_output.weight", vec![q_dim, 16], s + 5, 0.04),
+        ("post_attention_norm.weight", vec![16], s + 6, 0.05),
+        ("ffn_norm.weight", vec![16], s + 7, 0.05),
+        ("ffn_gate.weight", vec![16, 12], s + 8, 0.03),
+        ("ffn_up.weight", vec![16, 12], s + 9, 0.03),
+        ("ffn_down.weight", vec![12, 16], s + 10, 0.03),
+        ("post_ffw_norm_1.weight", vec![16], s + 11, 0.05),
+        ("pre_ffw_norm_2.weight", vec![16], s + 12, 0.05),
+        ("post_ffw_norm_2.weight", vec![16], s + 13, 0.05),
+        ("post_ffw_norm.weight", vec![16], s + 14, 0.05),
+        ("ffn_gate_inp.weight", vec![16, 4], s + 15, 0.2),
+        ("ffn_gate_inp.scale", vec![16], s + 16, 0.1),
+        ("ffn_gate_up_exps.weight", vec![16, 8, 4], s + 17, 0.04),
+        ("ffn_down_exps.weight", vec![4, 16, 4], s + 18, 0.04),
+    ] {
+        let count: usize = shape.iter().product();
+        map.insert_f32(
+            &format!("blk.{l}.{suffix}"),
+            &shape,
+            &deterministic_pattern(count, seed, scale),
+        );
+    }
+    map.insert_f32(&format!("blk.{l}.out_scale.weight"), &[1], &[0.9]);
+}
+
+#[test]
+fn test_gemma4_26b_a4b_dual_branch_moe_and_batched_parity() {
+    let mut recipe = Gemma4Recipe::new_moe_26b_a4b();
+    recipe.num_layers = 2;
+    recipe.hidden_dim = 16;
+    recipe.ffn_dim = 12;
+    recipe.expert_ffn_dim = Some(4);
+    recipe.n_heads_q = 2;
+    recipe.n_heads_kv = 1;
+    recipe.head_dim = 8;
+    recipe.head_dim_swa = Some(4);
+    recipe.sliding_window_pattern = vec![true, false];
+    recipe.sliding_window = 4;
+    recipe.vocab_size = 16;
+    recipe.num_experts = Some(4);
+    recipe.num_experts_per_tok = Some(2);
+    recipe.final_logit_softcap = Some(20.0);
+
+    let mut weights = MapWeights::new();
+    weights.insert_f32(
+        "token_embd.weight",
+        &[16, 16],
+        &deterministic_pattern(256, 1, 0.05),
+    );
+    weights.insert_f32(
+        "output_norm.weight",
+        &[16],
+        &deterministic_pattern(16, 2, 0.05),
+    );
+    weights.insert_f32(
+        "output.weight",
+        &[16, 16],
+        &deterministic_pattern(256, 3, 0.05),
+    );
+    for l in 0..2 {
+        populate_gemma4_26b_a4b_layer(&mut weights, l, recipe.layer_head_dim(l));
+    }
+
+    let tokens = [0_u32, 3, 6, 9];
+    let kv_len = 2 * 2 * 16 * 8;
+    let mut logits_batch = vec![0.0_f32; 16];
+    let mut kv_batch = vec![0.0_f32; kv_len];
+    let mut ctx_batch =
+        ExecutionContext::new(&tokens, 16, &mut logits_batch, &mut kv_batch).unwrap();
+    recipe
+        .prefill_step(&mut ctx_batch, &weights)
+        .expect("gemma4 MoE batched prefill");
+    ctx_batch.prepare_decode(11).unwrap();
+    recipe
+        .decode_step(&mut ctx_batch, &weights)
+        .expect("gemma4 MoE decode");
+
+    let mut logits_seq = vec![0.0_f32; 16];
+    let mut kv_seq = vec![0.0_f32; kv_len];
+    for (idx, &tok) in tokens.iter().enumerate() {
+        let one = [tok];
+        let mut ctx_t = ExecutionContext::new(&one, 16, &mut logits_seq, &mut kv_seq).unwrap();
+        ctx_t.advance_position(idx).unwrap();
+        recipe.prefill_step(&mut ctx_t, &weights).unwrap();
+    }
+    let mut ctx_dec = ExecutionContext::new(&[], 16, &mut logits_seq, &mut kv_seq).unwrap();
+    ctx_dec.advance_position(tokens.len()).unwrap();
+    ctx_dec.prepare_decode(11).unwrap();
+    recipe.decode_step(&mut ctx_dec, &weights).unwrap();
+
+    for (idx, (&a, &b)) in logits_batch.iter().zip(logits_seq.iter()).enumerate() {
+        assert!(a.is_finite() && a.abs() <= 20.0 + 1e-5);
+        assert!(
+            (a - b).abs() < 1e-4,
+            "26B-A4B batched vs seq diverged at {idx}: {a} vs {b}"
+        );
+    }
+}
+
+#[test]
+fn test_gemma4_short_gguf_ple_and_layer_output_scale_aliases() {
+    let mut recipe = Gemma4Recipe::new_edge_ple(8);
+    recipe.num_layers = 4;
+    recipe.hidden_dim = 16;
+    recipe.ffn_dim = 12;
+    recipe.n_heads_q = 2;
+    recipe.n_heads_kv = 1;
+    recipe.head_dim = 8;
+    recipe.head_dim_swa = Some(4);
+    recipe.sliding_window_pattern = vec![true, false, true, false];
+    recipe.shared_kv_layers = 2;
+    recipe.use_double_wide_mlp = true;
+    recipe.sliding_window = 3;
+    recipe.vocab_size = 16;
+    recipe.final_logit_softcap = Some(15.0);
+
+    let mut weights = MapWeights::new();
+    weights.insert_f32(
+        "token_embd.weight",
+        &[16, 16],
+        &deterministic_pattern(256, 1, 0.05),
+    );
+    weights.insert_f32(
+        "output_norm.weight",
+        &[16],
+        &deterministic_pattern(16, 2, 0.05),
+    );
+    weights.insert_f32(
+        "output.weight",
+        &[16, 16],
+        &deterministic_pattern(256, 3, 0.05),
+    );
+    weights.insert_f32(
+        "per_layer_token_embd.weight",
+        &[8 * 4, 16],
+        &deterministic_pattern(8 * 4 * 16, 4, 0.04),
+    );
+    weights.insert_f32(
+        "per_layer_model_proj.weight",
+        &[16, 8 * 4],
+        &deterministic_pattern(16 * 8 * 4, 5, 0.04),
+    );
+    weights.insert_f32(
+        "per_layer_proj_norm.weight",
+        &[8],
+        &deterministic_pattern(8, 6, 0.05),
+    );
+    weights.insert_f32("rope_freqs.weight", &[4], &[1.0, 1.0, 1e30, 1e30]);
+    for l in 0..4 {
+        populate_gemma4_e4b_layer(
+            &mut weights,
+            l,
+            recipe.has_kv(l),
+            recipe.layer_head_dim(l),
+            recipe.layer_ffn_dim(l),
+            8,
+        );
+        // Replace `per_layer_*` and `out_scale` with short GGUF aliases used by real Gemma 4 GGUFs.
+        for (old_suffix, new_suffix) in [
+            ("per_layer_inp_gate.weight", "inp_gate.weight"),
+            ("per_layer_proj.weight", "proj.weight"),
+            ("per_layer_post_norm.weight", "post_norm.weight"),
+            ("out_scale.weight", "layer_output_scale.weight"),
+        ] {
+            let old_key = format!("blk.{l}.{old_suffix}");
+            let new_key = format!("blk.{l}.{new_suffix}");
+            if let Some(entry) = weights.tensors.remove(&old_key) {
+                weights.tensors.insert(new_key, entry);
+            }
+        }
+    }
+
+    let kv_len = 4 * 2 * 16 * 8;
+    let mut logits = vec![0.0_f32; 16];
+    let mut kv = vec![0.0_f32; kv_len];
+    let mut ctx = ExecutionContext::new(&[1, 2, 3], 16, &mut logits, &mut kv).unwrap();
+    recipe
+        .prefill_step(&mut ctx, &weights)
+        .expect("gemma4 prefill with short PLE aliases");
+    ctx.prepare_decode(4).unwrap();
+    recipe
+        .decode_step(&mut ctx, &weights)
+        .expect("gemma4 decode with short PLE aliases");
+    assert!(logits.iter().all(|v| v.is_finite()));
 }
