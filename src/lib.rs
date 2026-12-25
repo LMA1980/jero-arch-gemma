@@ -1,5 +1,5 @@
-//! `jero-arch-gemma`: Google Gemma 2, Gemma 3, `FunctionGemma`, and Gemma 4 architecture recipes
-//! for the `SpacemiT` K3 platform.
+//! `jero-arch-gemma`: Google Gemma 2, Gemma 3, Gemma 3n, `FunctionGemma`, and Gemma 4 architecture
+//! recipes for the `SpacemiT` K3 platform.
 //!
 //! Implements [`ArchRecipe`] for Gemma 2, Gemma 3, `FunctionGemma`, and Gemma 4 topologies,
 //! integrating:
@@ -19,6 +19,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod cache;
+mod gemma3n;
 mod gemma4;
 mod weights;
 
@@ -40,6 +41,12 @@ use jero_kernels_rvv::{
 use cache::{
     CachedExpertNames, CachedLayerTensors, GemmaDecodeScratch, GemmaModelCache,
     get_or_build_model_cache,
+};
+pub use gemma3n::{
+    AltUpConfig, Gemma3nRecipe, MatFormerFfnSlice, PleAccessClass, PleTokenByteRange,
+    apply_altup_correct, apply_altup_predict, apply_gaussian_sparsity_inplace,
+    apply_laurel_residual, classify_ple_tensor_access, compute_matformer_ffn_batch,
+    lookup_gemma3n_ple_token_layer, ple_token_byte_range,
 };
 use gemma4::{
     apply_scale_free_rmsnorm_heads_inplace, apply_scale_free_rmsnorm_vec,
@@ -1467,23 +1474,23 @@ impl Gemma4Recipe {
     }
 }
 
-struct HydratedCommon {
-    num_layers: usize,
-    hidden_dim: usize,
-    ffn_dim: usize,
-    n_heads_q: usize,
-    n_heads_kv: usize,
-    head_dim: usize,
-    vocab_size: usize,
-    rms_eps: Option<f32>,
-    rope_freq_base: Option<f32>,
-    sliding_window: Option<usize>,
-    attn_logit_softcap: Option<f32>,
-    final_logit_softcap: Option<f32>,
+pub(crate) struct HydratedCommon {
+    pub(crate) num_layers: usize,
+    pub(crate) hidden_dim: usize,
+    pub(crate) ffn_dim: usize,
+    pub(crate) n_heads_q: usize,
+    pub(crate) n_heads_kv: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) vocab_size: usize,
+    pub(crate) rms_eps: Option<f32>,
+    pub(crate) rope_freq_base: Option<f32>,
+    pub(crate) sliding_window: Option<usize>,
+    pub(crate) attn_logit_softcap: Option<f32>,
+    pub(crate) final_logit_softcap: Option<f32>,
 }
 
 impl HydratedCommon {
-    fn from_metadata(metadata: &ModelMetadata) -> Self {
+    pub(crate) fn from_metadata(metadata: &ModelMetadata) -> Self {
         let tensors = metadata.tensors();
         let num_layers = if metadata.layer_count() > 0 {
             metadata.layer_count()
@@ -1582,7 +1589,7 @@ impl HydratedCommon {
     }
 }
 
-fn parse_st_f32(st: &SafeTensorsFile<'_>, keys: &[&str]) -> Option<f32> {
+pub(crate) fn parse_st_f32(st: &SafeTensorsFile<'_>, keys: &[&str]) -> Option<f32> {
     for &key in keys {
         if let Some(val) = st
             .metadata_value(key)
@@ -1595,7 +1602,7 @@ fn parse_st_f32(st: &SafeTensorsFile<'_>, keys: &[&str]) -> Option<f32> {
     None
 }
 
-fn parse_st_usize(st: &SafeTensorsFile<'_>, keys: &[&str]) -> Option<usize> {
+pub(crate) fn parse_st_usize(st: &SafeTensorsFile<'_>, keys: &[&str]) -> Option<usize> {
     for &key in keys {
         if let Some(val) = st
             .metadata_value(key)
@@ -1608,7 +1615,7 @@ fn parse_st_usize(st: &SafeTensorsFile<'_>, keys: &[&str]) -> Option<usize> {
     None
 }
 
-fn parse_gguf_linear_rope_factor(gguf: &GgufFile<'_>) -> Option<f32> {
+pub(crate) fn parse_gguf_linear_rope_factor(gguf: &GgufFile<'_>) -> Option<f32> {
     let arch = gguf.architecture();
     let type_key = format!("{arch}.rope.scaling.type");
     let scaling_type = gguf
@@ -1628,7 +1635,7 @@ fn parse_gguf_linear_rope_factor(gguf: &GgufFile<'_>) -> Option<f32> {
         .filter(|v| v.is_finite() && *v > 1.0)
 }
 
-fn parse_gguf_attn_scale(gguf: &GgufFile<'_>) -> Option<f32> {
+pub(crate) fn parse_gguf_attn_scale(gguf: &GgufFile<'_>) -> Option<f32> {
     let arch = gguf.architecture();
     let scale_key = format!("{arch}.attention.scale");
     if let Some(scale) = gguf
@@ -1647,7 +1654,7 @@ fn parse_gguf_attn_scale(gguf: &GgufFile<'_>) -> Option<f32> {
         .map(|scalar| 1.0_f32 / scalar.sqrt())
 }
 
-fn parse_st_linear_rope_factor(st: &SafeTensorsFile<'_>) -> Option<f32> {
+pub(crate) fn parse_st_linear_rope_factor(st: &SafeTensorsFile<'_>) -> Option<f32> {
     let arch = st.architecture();
     let type_key = format!("{arch}.rope.scaling.type");
     for &key in &[
@@ -1676,7 +1683,7 @@ fn parse_st_linear_rope_factor(st: &SafeTensorsFile<'_>) -> Option<f32> {
     .filter(|v| *v > 1.0)
 }
 
-fn parse_st_attn_scale(st: &SafeTensorsFile<'_>) -> Option<f32> {
+pub(crate) fn parse_st_attn_scale(st: &SafeTensorsFile<'_>) -> Option<f32> {
     let arch = st.architecture();
     let scale_key = format!("{arch}.attention.scale");
     if let Some(scale) = parse_st_f32(st, &[&scale_key, "attention.scale"]) {
@@ -1722,7 +1729,7 @@ fn find_desc<'a>(tensors: &'a [TensorDescriptor], names: &[&str]) -> Option<&'a 
     None
 }
 
-fn find_desc_layer0<'a>(
+pub(crate) fn find_desc_layer0<'a>(
     tensors: &'a [TensorDescriptor],
     gguf_suffix: &str,
     hf_suffixes: &[&str],
@@ -1753,7 +1760,7 @@ fn find_desc_layer0<'a>(
     None
 }
 
-fn infer_other_2d_dim(desc: &TensorDescriptor, known_dim: usize) -> Option<usize> {
+pub(crate) fn infer_other_2d_dim(desc: &TensorDescriptor, known_dim: usize) -> Option<usize> {
     if known_dim == 0 || desc.shape().len() != 2 {
         return None;
     }
@@ -1973,7 +1980,7 @@ impl GemmaLayerConfig<'_> {
         Ok(())
     }
 
-    fn validate(&self) -> Result<(), K3Error> {
+    pub(crate) fn validate(&self) -> Result<(), K3Error> {
         let arch = self.architecture;
         self.validate_scalars()?;
         self.validate_optional_params()?;
@@ -2174,14 +2181,14 @@ impl GemmaLayerConfig<'_> {
 }
 
 #[derive(Clone, Copy)]
-enum TokenInput<'a> {
+pub(crate) enum TokenInput<'a> {
     TokenId(u32),
     SoftEmbed(&'a [f32]),
 }
 
-const PREFILL_CHUNK_TOKENS: usize = 64;
+pub(crate) const PREFILL_CHUNK_TOKENS: usize = 64;
 
-fn validate_kv_capacity(
+pub(crate) fn validate_kv_capacity(
     cfg: &GemmaLayerConfig<'_>,
     kv_cache_len: usize,
     end_pos: usize,
@@ -2211,12 +2218,12 @@ fn validate_kv_capacity(
     Ok((layer_stride, capacity_slots))
 }
 
-struct AttentionViews<'a> {
-    q_or_fused: TensorView<'a>,
-    k: Option<TensorView<'a>>,
-    v: Option<TensorView<'a>>,
-    o: TensorView<'a>,
-    is_fused: bool,
+pub(crate) struct AttentionViews<'a> {
+    pub(crate) q_or_fused: TensorView<'a>,
+    pub(crate) k: Option<TensorView<'a>>,
+    pub(crate) v: Option<TensorView<'a>>,
+    pub(crate) o: TensorView<'a>,
+    pub(crate) is_fused: bool,
 }
 
 fn load_optional_v_view<'w>(
@@ -2253,7 +2260,7 @@ fn load_optional_v_view<'w>(
     }
 }
 
-fn load_attention_views<'a>(
+pub(crate) fn load_attention_views<'a>(
     cfg: &GemmaLayerConfig<'_>,
     layer: usize,
     weights: &'a dyn ModelWeights,
@@ -2431,7 +2438,7 @@ fn attend_linear_kv_plane(
     clippy::too_many_arguments,
     reason = "attention kernel needs layer, geometry, QKV slices, KV cache, and scratch"
 )]
-fn compute_layer_kv_attention_batched(
+pub(crate) fn compute_layer_kv_attention_batched(
     cfg: &GemmaLayerConfig<'_>,
     layer: usize,
     start_pos: usize,
@@ -2549,7 +2556,7 @@ fn add_optional_post_norm_residual(
     clippy::too_many_arguments,
     reason = "projects Q/K/V slices from either fused or separate attention weights"
 )]
-fn project_attention_qkv(
+pub(crate) fn project_attention_qkv(
     views: &AttentionViews<'_>,
     norm: &[f32],
     m: usize,
@@ -3889,7 +3896,7 @@ fn execute_gemma_prefill_chunk(
     )
 }
 
-fn validate_soft_prompt<'a>(
+pub(crate) fn validate_soft_prompt<'a>(
     cfg: &GemmaLayerConfig<'_>,
     ctx: &ExecutionContext<'a>,
 ) -> Result<Option<(&'a [f32], usize)>, K3Error> {
@@ -3940,7 +3947,7 @@ fn validate_soft_prompt<'a>(
     }
 }
 
-fn collect_prefill_inputs<'a>(
+pub(crate) fn collect_prefill_inputs<'a>(
     cfg: &GemmaLayerConfig<'_>,
     discrete_tokens: &[u32],
     soft_prompt: Option<(&'a [f32], usize)>,
