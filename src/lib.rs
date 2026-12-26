@@ -2186,7 +2186,7 @@ pub(crate) enum TokenInput<'a> {
     SoftEmbed(&'a [f32]),
 }
 
-pub(crate) const PREFILL_CHUNK_TOKENS: usize = 64;
+pub(crate) const PREFILL_CHUNK_TOKENS: usize = 512;
 
 pub(crate) fn validate_kv_capacity(
     cfg: &GemmaLayerConfig<'_>,

@@ -343,7 +343,7 @@ dependencies = [
 [[package]]
 name = "jero-core"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-core.git?branch=main#17c99026cbcf07493e20ff27ee3deffc3a72a52d"
+source = "git+https://github.com/LMA1980/jero-core.git?branch=main#f26eff9123e9ae4c9dc8bdd7c85ea46675669473"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -359,7 +359,7 @@ dependencies = [
 [[package]]
 name = "jero-kernels-rvv"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#8820521f031c555100870f5f1ff3ee836d73e4f4"
+source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#f013690a24f9ba8970a41d7830d337b09c38f307"
 dependencies = [
  "jero-core",
  "rayon",
