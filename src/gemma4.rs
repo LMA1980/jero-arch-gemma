@@ -665,7 +665,14 @@ pub(crate) fn apply_scale_free_rmsnorm_heads_inplace(
         } else {
             0.0_f32
         };
-        for x in slice {
+        let mut chunks = slice.chunks_exact_mut(4);
+        for c in &mut chunks {
+            c[0] *= inv_rms;
+            c[1] *= inv_rms;
+            c[2] *= inv_rms;
+            c[3] *= inv_rms;
+        }
+        for x in chunks.into_remainder() {
             *x *= inv_rms;
         }
     }

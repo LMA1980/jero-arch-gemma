@@ -37,6 +37,10 @@ use jero_kernels_rvv::{
     VectorKernel, apply_rope_with_inv_freq_and_layout, dequantize_token_row, geglu_f32,
     gqa_causal_attention_prefill_f32, logit_softcap_tanh_inplace, rmsnorm_unit_offset,
 };
+#[cfg(not(miri))]
+use jero_kernels_rvv::{
+    gemv_prequant_group_q8_0, gemv_prequant_group_q8k, quantize_row_q8_0, quantize_row_q8_k,
+};
 
 use cache::{
     CachedExpertNames, CachedLayerTensors, GemmaDecodeScratch, GemmaModelCache,
@@ -2552,6 +2556,117 @@ fn add_optional_post_norm_residual(
     Ok(())
 }
 
+#[cfg(not(miri))]
+thread_local! {
+    static FUSED_QKV_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static Q8K_GROUP_SCRATCH: RefCell<Vec<jero_kernels_rvv::quant_q8::BlockQ8K>> =
+        const { RefCell::new(Vec::new()) };
+    static Q8_0_GROUP_SCRATCH: RefCell<Vec<jero_kernels_rvv::quant_q8::BlockQ8_0>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(not(miri))]
+fn is_2d_or_trailing_ones(shape: &[usize]) -> bool {
+    shape.len() >= 2 && shape[2..].iter().all(|&d| d == 1)
+}
+
+#[cfg(not(miri))]
+fn validate_grouped_view_raw<'a>(
+    view: &'a TensorView<'a>,
+    out_len: usize,
+    in_dim: usize,
+) -> Option<(&'a [u8], QuantType)> {
+    let shape = view.shape();
+    if !is_2d_or_trailing_ones(shape) {
+        return None;
+    }
+    let (d0, d1) = (shape[0], shape[1]);
+    if !((d0 == in_dim && d1 == out_len) || (d0 == out_len && d1 == in_dim)) {
+        return None;
+    }
+    let quant = view.quant();
+    let blk_elems = quant.block_elements();
+    let blk_bytes = quant.block_bytes();
+    if blk_elems == 0 || in_dim % blk_elems != 0 {
+        return None;
+    }
+    let row_bytes = (in_dim / blk_elems).checked_mul(blk_bytes)?;
+    let need = out_len.checked_mul(row_bytes)?;
+    let raw = view.as_bytes();
+    if raw.len() < need {
+        return None;
+    }
+    Some((&raw[..need], quant))
+}
+
+#[cfg(not(miri))]
+fn try_grouped_m1_gemma(
+    input: &[f32],
+    pairs: &mut [(&mut [f32], &TensorView<'_>)],
+) -> Result<bool, K3Error> {
+    if pairs.len() < 2 || pairs.len() > 4 {
+        return Ok(false);
+    }
+    let in_dim = input.len();
+    let all_q8k = pairs.iter().all(|(out, w)| {
+        matches!(
+            w.quant(),
+            QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K
+        ) && validate_grouped_view_raw(w, out.len(), in_dim).is_some()
+    });
+    if all_q8k && in_dim % 256 == 0 {
+        let n_blk = in_dim / 256;
+        return Q8K_GROUP_SCRATCH.with(|cell| {
+            let Ok(mut q8k) = cell.try_borrow_mut() else {
+                return Ok(false);
+            };
+            if q8k.len() < n_blk {
+                q8k.resize(n_blk, jero_kernels_rvv::quant_q8::BlockQ8K::default());
+            }
+            quantize_row_q8_k(input, &mut q8k[..n_blk])?;
+            let mut specs = Vec::with_capacity(pairs.len());
+            for (out, w) in pairs.iter_mut() {
+                let len = out.len();
+                let Some((raw, q)) = validate_grouped_view_raw(w, len, in_dim) else {
+                    return Ok(false);
+                };
+                specs.push((&mut **out, raw, len, q));
+            }
+            gemv_prequant_group_q8k(&mut specs, &q8k[..n_blk])?;
+            Ok(true)
+        });
+    }
+    let first_q = pairs[0].1.quant();
+    let all_q8_0 = matches!(first_q, QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0)
+        && in_dim % 32 == 0
+        && pairs.iter().all(|(out, w)| {
+            w.quant() == first_q && validate_grouped_view_raw(w, out.len(), in_dim).is_some()
+        });
+    if all_q8_0 {
+        let n_blk = in_dim / 32;
+        return Q8_0_GROUP_SCRATCH.with(|cell| {
+            let Ok(mut q8_0) = cell.try_borrow_mut() else {
+                return Ok(false);
+            };
+            if q8_0.len() < n_blk {
+                q8_0.resize(n_blk, jero_kernels_rvv::quant_q8::BlockQ8_0::default());
+            }
+            quantize_row_q8_0(input, &mut q8_0[..n_blk])?;
+            let mut specs = Vec::with_capacity(pairs.len());
+            for (out, w) in pairs.iter_mut() {
+                let len = out.len();
+                let Some((raw, _)) = validate_grouped_view_raw(w, len, in_dim) else {
+                    return Ok(false);
+                };
+                specs.push((&mut **out, raw, len));
+            }
+            gemv_prequant_group_q8_0(&mut specs, first_q, &q8_0[..n_blk])?;
+            Ok(true)
+        });
+    }
+    Ok(false)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "projects Q/K/V slices from either fused or separate attention weights"
@@ -2569,23 +2684,58 @@ pub(crate) fn project_attention_qkv(
 ) -> Result<(), K3Error> {
     if views.is_fused {
         let stride = q_dim + 2 * kv_dim;
-        let mut fused_out = vec![0.0_f32; m * stride];
-        matmul_prequant_any(&mut fused_out, &views.q_or_fused, norm, prequant, m)?;
-        for t in 0..m {
-            let row = &fused_out[t * stride..(t + 1) * stride];
-            q_slice[t * q_dim..(t + 1) * q_dim].copy_from_slice(&row[..q_dim]);
-            k_slice[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&row[q_dim..q_dim + kv_dim]);
-            v_slice[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&row[q_dim + kv_dim..]);
-        }
-    } else {
-        matmul_prequant_any(q_slice, &views.q_or_fused, norm, prequant, m)?;
-        if let Some(k_w) = &views.k {
-            matmul_prequant_any(k_slice, k_w, norm, prequant, m)?;
-            if let Some(v_w) = &views.v {
-                matmul_prequant_any(v_slice, v_w, norm, prequant, m)?;
-            } else {
-                v_slice.copy_from_slice(k_slice);
+        let need = m * stride;
+        let copy_out = |fused_out: &[f32], q: &mut [f32], k: &mut [f32], v: &mut [f32]| {
+            for t in 0..m {
+                let row = &fused_out[t * stride..(t + 1) * stride];
+                q[t * q_dim..(t + 1) * q_dim].copy_from_slice(&row[..q_dim]);
+                k[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&row[q_dim..q_dim + kv_dim]);
+                v[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&row[q_dim + kv_dim..]);
             }
+        };
+        #[cfg(not(miri))]
+        {
+            return FUSED_QKV_SCRATCH.with(|cell| {
+                let mut fused_buf = cell.borrow_mut();
+                if fused_buf.len() < need {
+                    fused_buf.resize(need, 0.0_f32);
+                }
+                matmul_prequant_any(&mut fused_buf[..need], &views.q_or_fused, norm, prequant, m)?;
+                copy_out(&fused_buf[..need], q_slice, k_slice, v_slice);
+                Ok(())
+            });
+        }
+        #[cfg(miri)]
+        {
+            let mut fused_out = vec![0.0_f32; need];
+            matmul_prequant_any(&mut fused_out, &views.q_or_fused, norm, prequant, m)?;
+            copy_out(&fused_out, q_slice, k_slice, v_slice);
+            return Ok(());
+        }
+    }
+    #[cfg(not(miri))]
+    if m == 1
+        && let Some(k_w) = &views.k
+    {
+        if let Some(v_w) = &views.v {
+            if try_grouped_m1_gemma(
+                norm,
+                &mut [(q_slice, &views.q_or_fused), (k_slice, k_w), (v_slice, v_w)],
+            )? {
+                return Ok(());
+            }
+        } else if try_grouped_m1_gemma(norm, &mut [(q_slice, &views.q_or_fused), (k_slice, k_w)])? {
+            v_slice.copy_from_slice(k_slice);
+            return Ok(());
+        }
+    }
+    matmul_prequant_any(q_slice, &views.q_or_fused, norm, prequant, m)?;
+    if let Some(k_w) = &views.k {
+        matmul_prequant_any(k_slice, k_w, norm, prequant, m)?;
+        if let Some(v_w) = &views.v {
+            matmul_prequant_any(v_slice, v_w, norm, prequant, m)?;
+        } else {
+            v_slice.copy_from_slice(k_slice);
         }
     }
     Ok(())
@@ -3227,9 +3377,22 @@ fn run_dense_ffn_batch(
     let g_slice = &mut gate_buf[..m * ffn_dim];
     let u_slice = &mut up_buf[..m * ffn_dim];
     let a_slice = &mut geglu_buf[..m * ffn_dim];
-    prequant.begin_batch(m, cfg.hidden_dim);
-    matmul_prequant_any(g_slice, &views.gate, norm_hidden, prequant, m)?;
-    matmul_prequant_any(u_slice, &views.up, norm_hidden, prequant, m)?;
+    #[cfg(not(miri))]
+    let grouped_done = if m == 1 {
+        try_grouped_m1_gemma(
+            norm_hidden,
+            &mut [(g_slice, &views.gate), (u_slice, &views.up)],
+        )?
+    } else {
+        false
+    };
+    #[cfg(miri)]
+    let grouped_done = false;
+    if !grouped_done {
+        prequant.begin_batch(m, cfg.hidden_dim);
+        matmul_prequant_any(g_slice, &views.gate, norm_hidden, prequant, m)?;
+        matmul_prequant_any(u_slice, &views.up, norm_hidden, prequant, m)?;
+    }
     geglu_f32(a_slice, g_slice, u_slice)?;
     prequant.begin_batch(m, ffn_dim);
     matmul_prequant_any(out, &views.down, a_slice, prequant, m)
@@ -3249,9 +3412,16 @@ fn apply_optional_shared_expert_gate(
     };
     let shexp_gate =
         validate_2d_matvec_view(weights.tensor(name)?, cfg.architecture, cfg.hidden_dim, 1)?;
-    let mut gate_logits = vec![0.0_f32; m];
+    let mut stack_logits = [0.0_f32; 64];
+    let mut heap_logits = Vec::new();
+    let gate_logits = if m <= stack_logits.len() {
+        &mut stack_logits[..m]
+    } else {
+        heap_logits.resize(m, 0.0_f32);
+        &mut heap_logits[..]
+    };
     prequant.begin_batch(m, cfg.hidden_dim);
-    matmul_prequant_any(&mut gate_logits, &shexp_gate, attn_out, prequant, m)?;
+    matmul_prequant_any(gate_logits, &shexp_gate, attn_out, prequant, m)?;
     for (t, &logit) in gate_logits.iter().enumerate() {
         let sig = 1.0_f32 / (1.0_f32 + (-logit).exp());
         for val in &mut mlp_out[t * cfg.hidden_dim..(t + 1) * cfg.hidden_dim] {
