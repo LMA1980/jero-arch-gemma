@@ -178,7 +178,7 @@ fn validate_matvec_shape(
             "matvec weight tensor has empty shape",
         ));
     }
-    if shape.len() == 2 {
+    if shape.len() >= 2 && shape[2..].iter().all(|&d| d == 1) {
         let (d0, d1) = (shape[0], shape[1]);
         if !((d0 == cols && d1 == rows) || (d0 == rows && d1 == cols)) {
             return Err(tensor_bounds_err(
@@ -235,7 +235,8 @@ pub fn matvec_any(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> R
     validate_matvec_shape(weights, out.len(), input.len())?;
 
     #[cfg(not(miri))]
-    if weights.shape().len() == 2
+    if weights.shape().len() >= 2
+        && weights.shape()[2..].iter().all(|&d| d == 1)
         && weights.quant() != QuantType::F32
         && weights.quant() != QuantType::I2_S
         && is_supported_gemma_quant(weights.quant())
@@ -252,7 +253,11 @@ pub fn matvec_any(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> R
     }
 
     #[cfg(not(miri))]
-    if out.len() >= 64 && weights.shape().len() == 2 && weights.quant() == QuantType::F32 {
+    if out.len() >= 64
+        && weights.shape().len() >= 2
+        && weights.shape()[2..].iter().all(|&d| d == 1)
+        && weights.quant() == QuantType::F32
+    {
         let cols = input.len();
         let rows = out.len();
         let shape = weights.shape();
@@ -416,9 +421,6 @@ pub(crate) fn matmul_prequant_any(
     let out_dim = out.len() / m;
     let in_dim = inputs.len() / m;
     validate_matvec_shape(weights, out_dim, in_dim)?;
-    if m == 1 && weights.quant() == QuantType::F32 {
-        return matvec_f32(out, weights, inputs);
-    }
     matmul_prequant_q8_parallel(out, weights, inputs, prequant, m)
 }
 
@@ -681,7 +683,8 @@ pub(crate) fn validate_2d_matvec_view<'w>(
         ));
     }
     let shape = view.shape();
-    if shape.len() != 2
+    if shape.len() < 2
+        || shape[2..].iter().any(|&d| d != 1)
         || !((shape[0] == in_dim && shape[1] == out_dim)
             || (shape[0] == out_dim && shape[1] == in_dim))
     {
@@ -753,7 +756,7 @@ pub(crate) fn embed_token_hidden_into(
         ));
     }
     let shape = embd.shape();
-    if shape.len() != 2 {
+    if shape.len() < 2 || shape[2..].iter().any(|&d| d != 1) {
         return Err(tensor_bounds_err(
             &embd,
             format!(
@@ -802,7 +805,14 @@ pub(crate) fn embed_token_hidden_into(
         reason = "hidden_dim fits comfortably in f32"
     )]
     let scale = (hidden_dim as f32).sqrt();
-    for v in hidden {
+    let mut chunks = hidden.chunks_exact_mut(4);
+    for c in &mut chunks {
+        c[0] *= scale;
+        c[1] *= scale;
+        c[2] *= scale;
+        c[3] *= scale;
+    }
+    for v in chunks.into_remainder() {
         *v *= scale;
     }
     Ok(())
